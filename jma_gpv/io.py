@@ -1,0 +1,448 @@
+"""気象庁 GPV 統一読込・メタデータ検査・DataFrame 変換モジュール。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+try:
+    xr.set_options(use_new_combine_kwarg_defaults=True)
+except (ValueError, KeyError):
+    pass
+
+from .decoders.bufr4 import decode_jma_ryuiki_bufr4, inspect_bufr4_file
+from .decoders.grib2_rle import decode_jma_rle_grib2
+from .decoders.grib2_scan import extract_grib2_subset, scan_grib_file
+from .exceptions import (
+    JmaDependencyError,
+    JmaFormatError,
+    JmaSpatialError,
+    JmaVariableNotFoundError,
+)
+from .registry import identify_file, lookup_param_keys_by_name, resolve_param, resolve_param_by_short_name
+from .session import JmaSession, filter_bufr_files, filter_grib_files, filter_shapefiles
+from .types import BBOX_PRESETS, BBox, JmaFileInfo, ParamSpec
+
+
+def standardize_grid_coords(ds: xr.Dataset, *, wrap_lon_180: bool = False) -> xr.Dataset:
+    """Dataset の空間・気圧面座標を (lat, lon, level) に統一し、緯度昇順・気圧面降順に正規化する。"""
+    rename_candidates = {
+        "latitude": "lat",
+        "longitude": "lon",
+        "pressure_level": "level",
+        "isobaricInhPa": "level",
+    }
+    rename_map = {old: new for old, new in rename_candidates.items() if old in ds.coords and new not in ds.coords}
+    if rename_map:
+        ds = ds.rename(rename_map)
+
+    if "lon" in ds.dims and ds.sizes["lon"] > 1:
+        if wrap_lon_180 and float(ds["lon"].max()) > 180.0:
+            ds = ds.assign_coords(lon=(((ds["lon"] + 180.0) % 360.0) - 180.0))
+            ds = ds.sortby("lon")
+            lon_idx = ds.indexes["lon"]
+            if lon_idx.has_duplicates:
+                ds = ds.isel(lon=~lon_idx.duplicated())
+        elif float(ds["lon"][0]) > float(ds["lon"][-1]):
+            ds = ds.sortby("lon")
+
+    if "lat" in ds.dims and ds.sizes["lat"] > 1:
+        if float(ds["lat"][0]) > float(ds["lat"][-1]):
+            ds = ds.sortby("lat")
+
+    if "level" in ds.dims and ds.sizes["level"] > 1:
+        if float(ds["level"][0]) < float(ds["level"][-1]):
+            ds = ds.sortby("level", ascending=False)
+
+    return ds
+
+
+def _resolve_bbox(bbox: BBox | str) -> BBox:
+    if isinstance(bbox, str):
+        key = bbox.upper()
+        if key not in BBOX_PRESETS:
+            raise JmaSpatialError(f"未定義の領域プリセットです: {bbox}（利用可能: {list(BBOX_PRESETS)}）")
+        return BBOX_PRESETS[key]
+    return bbox
+
+
+def _slice_dataset_bbox(ds: xr.Dataset, bbox: BBox | str) -> xr.Dataset:
+    lon_min, lon_max, lat_min, lat_max = _resolve_bbox(bbox)
+    if "lat" not in ds.coords or "lon" not in ds.coords:
+        return ds
+    lons = ds["lon"].values
+    if float(np.nanmax(lons)) > 180.0 and lon_min < 0:
+        lon_min = lon_min % 360.0
+    if float(np.nanmax(lons)) > 180.0 and lon_max < 0:
+        lon_max = lon_max % 360.0
+    sub = ds.sel(lat=slice(lat_min, lat_max), lon=slice(lon_min, lon_max))
+    if sub.sizes.get("lat", 0) == 0 or sub.sizes.get("lon", 0) == 0:
+        raise JmaSpatialError(f"指定矩形 {bbox} に含まれる格子点がありません。")
+    return sub
+
+
+def _enrich_dataset_attrs(
+    ds: xr.Dataset,
+    info: JmaFileInfo,
+    df_scan: pd.DataFrame | None = None,
+) -> xr.Dataset:
+    """Dataset および各変数に気象庁ローカル変数名・単位・種別メタデータを補完する。"""
+    ds.attrs.setdefault("jma_product_code", info.product_code)
+    ds.attrs.setdefault("jma_product_name_ja", info.product_name_ja)
+    ds.attrs.setdefault("jma_format", info.format)
+    ds.attrs.setdefault("is_sparse_coastal", info.is_sparse_coastal)
+
+    first_disc = int(df_scan["discipline"].iloc[0]) if (df_scan is not None and len(df_scan)) else -1
+    first_cat = int(df_scan["param_cat"].iloc[0]) if (df_scan is not None and len(df_scan)) else -1
+    first_num = int(df_scan["param_num"].iloc[0]) if (df_scan is not None and len(df_scan)) else -1
+
+    rename_vars: dict[str, str] = {}
+    for vname, da in ds.data_vars.items():
+        raw_sname = str(da.attrs.get("GRIB_shortName", vname))
+        raw_units = str(da.attrs.get("units", da.attrs.get("GRIB_units", "")))
+        has_grib_nums = (
+            str(da.attrs.get("GRIB_parameterCategory", "")).lstrip("-").isdigit()
+            and str(da.attrs.get("GRIB_parameterNumber", "")).lstrip("-").isdigit()
+        )
+        if has_grib_nums:
+            disc = int(da.attrs.get("GRIB_discipline", first_disc)) if str(da.attrs.get("GRIB_discipline", "")).lstrip("-").isdigit() else 0
+            pcat = int(da.attrs["GRIB_parameterCategory"])
+            pnum = int(da.attrs["GRIB_parameterNumber"])
+            spec = resolve_param(
+                disc,
+                pcat,
+                pnum,
+                product_code=info.product_code,
+                eccodes_short_name=raw_sname,
+                eccodes_units=raw_units,
+            )
+        elif vname != "unknown" and raw_sname != "unknown":
+            by_name = resolve_param_by_short_name(raw_sname, eccodes_units=raw_units)
+            spec = by_name if by_name is not None else ParamSpec(raw_sname, str(da.attrs.get("long_name", raw_sname)), raw_units)
+        else:
+            spec = resolve_param(
+                first_disc,
+                first_cat,
+                first_num,
+                product_code=info.product_code,
+                eccodes_short_name=raw_sname,
+                eccodes_units=raw_units,
+            )
+        da.attrs["jma_name_ja"] = spec.name_ja
+        da.attrs["recommended_cmap"] = spec.recommended_cmap
+        da.attrs["is_sparse_coastal"] = info.is_sparse_coastal
+        if spec.units and (not da.attrs.get("units") or da.attrs.get("units") == "unknown"):
+            da.attrs["units"] = spec.units
+        if spec.is_categorical and spec.categories:
+            da.attrs["jma_categories"] = spec.categories
+        if vname == "unknown" and spec.short_name != "unknown" and spec.short_name not in ds.data_vars:
+            rename_vars[vname] = spec.short_name
+
+    if rename_vars:
+        ds = ds.rename(rename_vars)
+    return ds
+
+
+def _open_cfgrib_datasets(path: Path, *, wrap_lon_180: bool = False) -> list[xr.Dataset]:
+    try:
+        import cfgrib
+    except ImportError as exc:
+        raise JmaDependencyError("標準 GRIB の読み込みには cfgrib / eccodes が必要です (`pip install cfgrib eccodes`)。") from exc
+
+    datasets = cfgrib.open_datasets(str(path), backend_kwargs={"indexpath": "", "errors": "ignore"})
+    loaded: list[xr.Dataset] = []
+    for ds in datasets:
+        try:
+            ds_mem = ds.load()
+            if "latitude" in ds_mem.coords or "lat" in ds_mem.coords:
+                ds_mem = standardize_grid_coords(ds_mem, wrap_lon_180=wrap_lon_180)
+            loaded.append(ds_mem)
+        finally:
+            ds.close()
+    return loaded
+
+
+def inspect_file(path: str | Path, *, max_messages: int | None = None) -> pd.DataFrame:
+    """全データをデコードせずにファイル／アーカイブ内の格納要素メタデータを一覧化する。"""
+    info = identify_file(path, inspect_archive=True)
+
+    with JmaSession() as sess:
+        files = sess.resolve_inputs(path)
+        gribs = filter_grib_files(files)
+        bufrs = filter_bufr_files(files)
+        shps = filter_shapefiles(files)
+
+        if gribs:
+            parts: list[pd.DataFrame] = []
+            for gf in gribs:
+                df = scan_grib_file(gf, max_messages=max_messages)
+                if df.empty:
+                    continue
+                df.insert(0, "file_name", gf.name)
+                specs = [
+                    resolve_param(int(r.discipline), int(r.param_cat), int(r.param_num), product_code=info.product_code)
+                    for r in df.itertuples()
+                ]
+                df["short_name"] = [s.short_name for s in specs]
+                df["name_ja"] = [s.name_ja for s in specs]
+                df["units"] = [s.units for s in specs]
+                parts.append(df)
+            return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+        if bufrs:
+            parts = [inspect_bufr4_file(bf) for bf in bufrs]
+            return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+        if shps:
+            try:
+                import geopandas as gpd
+            except ImportError as exc:
+                raise JmaDependencyError("Shapefile の検査には geopandas が必要です (`pip install geopandas`)。") from exc
+            rows = []
+            for sf in shps:
+                gdf = gpd.read_file(sf, rows=5)
+                rows.append(
+                    {
+                        "file_name": sf.name,
+                        "crs": str(gdf.crs),
+                        "columns": ", ".join(c for c in gdf.columns if c != "geometry"),
+                        "geom_types": ", ".join(sorted(set(gdf.geometry.geom_type.dropna()))),
+                    }
+                )
+            return pd.DataFrame(rows)
+
+    raise JmaFormatError(f"検査可能な気象データ（GRIB/BUFR/Shapefile）が見つかりません: {path}")
+
+
+def load_dataset(
+    path: str | Path,
+    *,
+    variables: Sequence[str] | None = None,
+    param_keys: Sequence[tuple[int, int, int]] | None = None,
+    levels: Sequence[float] | None = None,
+    steps: Sequence[int] | None = None,
+    members: Sequence[int] | None = None,
+    bbox: BBox | str | None = None,
+    wrap_lon_180: bool = False,
+    memory_guard_mb: float = 80.0,
+    field_index: int = 0,
+    file_index: int = 0,
+    missing_level: int | None = 0,
+) -> xr.Dataset:
+    """気象庁データ（GRIB2標準 / RLE / GRIB1 / BUFR4 / アーカイブ）を統一座標の xarray.Dataset として読み込む。"""
+    info = identify_file(path, inspect_archive=True)
+
+    with JmaSession() as sess:
+        files = sess.resolve_inputs(path)
+        gribs = filter_grib_files(files)
+        bufrs = filter_bufr_files(files)
+
+        if gribs:
+            if file_index >= len(gribs):
+                raise JmaVariableNotFoundError(f"file_index={file_index} が範囲外です（検出ファイル数: {len(gribs)}）")
+            target = sess.ensure_ascii_path(gribs[file_index])
+            df_scan = scan_grib_file(target)
+
+            # テンプレート 5.200 / 7.200 ランレングス圧縮
+            if not df_scan.empty and (df_scan["drt_num"] == 200).any():
+                da, meta = decode_jma_rle_grib2(target, field_index=field_index, missing_level=missing_level)
+                spec = resolve_param(
+                    int(meta.get("discipline", 0)),
+                    int(meta.get("param_cat", 1)),
+                    int(meta.get("param_num", 200)),
+                    product_code=info.product_code,
+                )
+                da = da.rename(spec.short_name)
+                da.attrs["jma_name_ja"] = spec.name_ja
+                da.attrs["units"] = spec.units
+                da.attrs["recommended_cmap"] = spec.recommended_cmap
+                ds = da.to_dataset()
+                ds = _enrich_dataset_attrs(ds, info, df_scan)
+                return _slice_dataset_bbox(ds, bbox) if bbox is not None else ds
+
+            # 標準 GRIB2 / 大容量アンサンブル GRIB2
+            size_mb = target.stat().st_size / (1024 * 1024)
+            resolved_keys: list[tuple[int, int, int]] | None = list(param_keys) if param_keys else None
+            if resolved_keys is None and variables:
+                k_acc: list[tuple[int, int, int]] = []
+                for v in variables:
+                    k_acc.extend(lookup_param_keys_by_name(v))
+                if k_acc:
+                    resolved_keys = k_acc
+
+            need_subset = (
+                (not df_scan.empty and (df_scan["edition"] == 2).all())
+                and (
+                    size_mb > memory_guard_mb
+                    or resolved_keys is not None
+                    or levels is not None
+                    or steps is not None
+                    or members is not None
+                )
+            )
+
+            open_target = target
+            if need_subset:
+                subset_path = sess.work_dir / "subset_extract.grib2"
+                surf_vals_pa = [float(lv) * 100.0 for lv in levels] if levels is not None else None
+                # 変数未指定の大容量ファイルは最頻出（代表）1要素のみ安全抽出
+                sel_pdt: int | None = None
+                sel_stype: int | None = None
+                if resolved_keys is None and size_mb > memory_guard_mb:
+                    top = (
+                        df_scan.groupby(["discipline", "param_cat", "param_num", "surf_type", "pdt"], as_index=False)
+                        .size()
+                        .sort_values("size", ascending=False)
+                        .iloc[0]
+                    )
+                    resolved_keys = [(int(top["discipline"]), int(top["param_cat"]), int(top["param_num"]))]
+                    sel_pdt = int(top["pdt"])
+                    sel_stype = int(top["surf_type"]) if int(top["surf_type"]) >= 0 else None
+
+                n_written = extract_grib2_subset(
+                    target,
+                    subset_path,
+                    param_keys=resolved_keys,
+                    surf_type=sel_stype,
+                    surf_vals=surf_vals_pa,
+                    pdt=sel_pdt,
+                    steps=steps,
+                    members=members,
+                )
+                if n_written == 0:
+                    raise JmaVariableNotFoundError(
+                        f"指定条件（variables={variables}, levels={levels}, steps={steps}, members={members}）に一致するフィールドがありません。"
+                    )
+                open_target = subset_path
+
+            ds_list = _open_cfgrib_datasets(open_target, wrap_lon_180=wrap_lon_180)
+            if not ds_list:
+                raise JmaFormatError(f"cfgrib でデータセットを開けませんでした: {target.name}")
+
+            # 複数ハイパーキューブがある場合は座標互換なものを統合（競合時は代表1つ）
+            if len(ds_list) == 1:
+                ds_out = ds_list[0]
+            else:
+                try:
+                    ds_out = xr.merge(ds_list, compat="override", join="outer")
+                except Exception:
+                    ds_out = next((d for d in ds_list if "number" in d.dims), ds_list[0])
+
+            ds_out = _enrich_dataset_attrs(ds_out, info, df_scan)
+            if variables:
+                keep = [v for v in variables if v in ds_out.data_vars]
+                if keep:
+                    ds_out = ds_out[keep]
+            return _slice_dataset_bbox(ds_out, bbox) if bbox is not None else ds_out
+
+        if bufrs:
+            parts = [decode_jma_ryuiki_bufr4(bf)[0] for bf in bufrs]
+            df_cat = pd.concat(parts, ignore_index=True)
+            ds_out = xr.Dataset.from_dataframe(df_cat)
+            ds_out = _enrich_dataset_attrs(ds_out, info)
+            return ds_out
+
+    raise JmaFormatError(f"xarray.Dataset として読み込めるデータが見つかりません: {path}")
+
+
+def to_dataframe(
+    source: xr.Dataset | xr.DataArray | str | Path,
+    *,
+    drop_na: bool = True,
+    include_valid_time: bool = True,
+    tz: str | None = "Asia/Tokyo",
+    bbox: BBox | str | None = None,
+    **load_kwargs: Any,
+) -> pd.DataFrame:
+    """xarray オブジェクトまたは気象庁ファイル（GRIB2 / BUFR4 / Shapefile / ZIP）を標準スキーマの DataFrame に変換する。"""
+    if isinstance(source, (str, Path)):
+        info = identify_file(source, inspect_archive=True)
+        with JmaSession() as sess:
+            files = sess.resolve_inputs(source)
+            bufrs = filter_bufr_files(files)
+            shps = filter_shapefiles(files)
+            if info.format == "bufr4" or (bufrs and not filter_grib_files(files)):
+                parts = [decode_jma_ryuiki_bufr4(bf)[0] for bf in bufrs]
+                df = pd.concat(parts, ignore_index=True)
+                if bbox is not None and not df.empty:
+                    lon_min, lon_max, lat_min, lat_max = _resolve_bbox(bbox)
+                    df = df[(df["lon"] >= lon_min) & (df["lon"] <= lon_max) & (df["lat"] >= lat_min) & (df["lat"] <= lat_max)].reset_index(drop=True)
+                return df
+            if info.format == "shapefile" or (shps and not filter_grib_files(files)):
+                try:
+                    import geopandas as gpd
+                except ImportError as exc:
+                    raise JmaDependencyError("Shapefile の読み込みには geopandas が必要です (`pip install geopandas`)。") from exc
+                gdf = gpd.read_file(shps[0])
+                if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
+                    gdf = gdf.to_crs(epsg=4326)
+                return pd.DataFrame(gdf)
+
+        ds = load_dataset(source, bbox=bbox, **load_kwargs)
+    elif isinstance(source, xr.DataArray):
+        ds = source.to_dataset(name=source.name or "value")
+        if bbox is not None:
+            ds = _slice_dataset_bbox(ds, bbox)
+    else:
+        ds = _slice_dataset_bbox(source, bbox) if bbox is not None else source
+
+    df = ds.to_dataframe().reset_index()
+    if drop_na:
+        data_cols = [c for c in ds.data_vars if c in df.columns]
+        if data_cols:
+            df = df.dropna(subset=data_cols, how="all").reset_index(drop=True)
+
+    if include_valid_time and "valid_time" in df.columns and tz:
+        try:
+            vt = pd.to_datetime(df["valid_time"], utc=True)
+            df["valid_time"] = vt.dt.tz_convert(tz)
+        except Exception:
+            pass
+
+    if "step" in df.columns and "step_hours" not in df.columns:
+        try:
+            df["step_hours"] = pd.to_timedelta(df["step"]).dt.total_seconds() / 3600.0
+        except Exception:
+            pass
+
+    # 標準列順へ並べ替え
+    front = [c for c in ("valid_time", "step_hours", "lat", "lon", "level", "number") if c in df.columns]
+    rest = [c for c in df.columns if c not in front]
+    return df[front + rest]
+
+
+def open_mf_dataset(
+    paths: str | Path | Sequence[str | Path],
+    *,
+    pattern: str = "*",
+    concat_dim: str = "file_idx",
+    **load_kwargs: Any,
+) -> xr.Dataset:
+    """複数ファイルまたはディレクトリ配下の気象庁データを一括読み込みし、1つの xarray.Dataset に結合する。"""
+    if isinstance(paths, (str, Path)):
+        p = Path(paths)
+        if p.is_dir():
+            target_paths = sorted(f for f in p.glob(pattern) if f.is_file())
+        else:
+            target_paths = [p]
+    else:
+        target_paths = [Path(x) for x in paths]
+
+    if not target_paths:
+        raise JmaFormatError(f"結合対象ファイルが見つかりません: {paths}")
+
+    datasets = [load_dataset(tp, **load_kwargs) for tp in target_paths]
+    if len(datasets) == 1:
+        return datasets[0]
+
+    # 既存の時間次元（time / step / valid_time）で自動結合できる場合は優先
+    if concat_dim in datasets[0].dims:
+        combined = xr.concat(datasets, dim=concat_dim)
+        return combined.sortby(concat_dim) if concat_dim in combined.coords else combined
+
+    return xr.concat(datasets, dim=concat_dim)
+

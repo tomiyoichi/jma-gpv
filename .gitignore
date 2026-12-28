@@ -1,0 +1,18 @@
+# ローカル検証データ・個人メモ（Git / PyPI に含めない）
+data/
+output/
+memo.txt
+TODO.txt
+README.txt
+
+# Python / ビルド生成物
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db

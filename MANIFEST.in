@@ -1,0 +1,9 @@
+include README.md LICENSE pyproject.toml
+recursive-include jma_gpv *.py
+prune data
+prune output
+prune tests
+prune .pytest_cache
+prune .github
+exclude memo.txt TODO.txt README.txt
+global-exclude __pycache__ *.py[cod]

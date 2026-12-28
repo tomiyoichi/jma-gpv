@@ -1,0 +1,78 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jma-gpv"
+version = "0.1.0"
+description = "気象庁 GPV（GRIB2標準・RLE・BUFR4・Shapefile）汎用判読・解析・可視化ライブラリ"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "TOMI Yoichi", email = "tomiyoichi@gmail.com" },
+]
+keywords = [
+    "jma",
+    "gpv",
+    "grib2",
+    "bufr",
+    "meteorology",
+    "weather",
+    "xarray",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+    "Topic :: Scientific/Engineering :: GIS",
+]
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "xarray>=2024.1",
+    "matplotlib>=3.8",
+    "scipy>=1.11",
+    "cfgrib>=0.9.10",
+    "eccodes>=1.6",
+]
+
+[project.optional-dependencies]
+geo = [
+    "cartopy>=0.22",
+    "geopandas>=0.14",
+    "rasterio>=1.3",
+]
+io = [
+    "netCDF4>=1.6",
+    "pyarrow>=14.0",
+]
+dev = [
+    "pytest>=8.0",
+    "build>=1.2",
+    "twine>=5.0",
+]
+all = [
+    "jma-gpv[geo,io,dev]",
+]
+
+[project.urls]
+Homepage = "https://github.com/tomiyoichi/jma-gpv"
+Repository = "https://github.com/tomiyoichi/jma-gpv"
+Issues = "https://github.com/tomiyoichi/jma-gpv/issues"
+
+[tool.setuptools.packages.find]
+include = ["jma_gpv*"]
+exclude = ["tests*", "data*", "output*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
