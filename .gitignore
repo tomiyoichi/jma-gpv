@@ -4,6 +4,7 @@ output/
 memo.txt
 TODO.txt
 README.txt
+test.ipynb
 
 # Python / ビルド生成物
 __pycache__/

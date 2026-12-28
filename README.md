@@ -18,6 +18,8 @@
 ## 対応データ種別
 
 [気象庁 GPVサンプルデータ](https://www.data.jma.go.jp/developer/gpv_sample.html) で公開されているデータセットのうち、**ひまわり標準データを除く全データ種別で動作確認・テスト済み**です（詳細な操作手順は [docs/jma_gpv_manual.md](docs/jma_gpv_manual.md) を参照してください）。
+[notebooks/](notebooks/)に各データ種別ごとのJupyter Notebookがあります。notebooks/dataに気象庁のサンプルデータを保存して動作確認ができます。
+(Windows11のPython環境で動作チェックしております。その他のプラットフォームではフォントなど適宜調整してください。)
 
 | カテゴリ | 主な対応データ種別 | 主なフォーマット |
 | :--- | :--- | :--- |
