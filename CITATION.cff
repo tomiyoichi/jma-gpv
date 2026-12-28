@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: jma-gpv
+message: "論文・記事・図表・資料等で本ライブラリを利用された場合は、可能であれば以下のように引用していただけると幸いです（任意）。"
+type: software
+authors:
+  - family-names: "TOMI"
+    given-names: "Yoichi"
+    email: "tomiyoichi@gmail.com"
+version: 0.1.3
+date-released: 2026-12-28
+license: MIT
+repository-code: "https://github.com/tomiyoichi/jma-gpv"
+url: "https://pypi.org/project/jma-gpv/"
+abstract: >-
+  気象庁が配信する各種 GPV・実況・解析・ガイダンス・海洋・防災メッシュデータ
+  （GRIB2 標準・テンプレート 5.200/7.200 ランレングス圧縮・BUFR4・Shapefile）を
+  統一的な Python API で判読・抽出・解析・可視化するための汎用ライブラリ。
+keywords:
+  - jma
+  - gpv
+  - grib2
+  - bufr
+  - meteorology
+  - weather
+  - xarray

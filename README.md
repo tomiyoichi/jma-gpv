@@ -74,6 +74,28 @@ jg.plot_timeseries(
 pytest -v
 ```
 
+## 引用・クレジット（Citation）
+
+本ライブラリは MIT License のもとで提供しており、出力結果の公開時に引用を法的に強制するものではありません。  
+ただし、論文・技術記事・図表・発表資料等で本ライブラリを利用された場合は、可能であれば以下のようなクレジット・引用を添えていただけると開発の励みになります（GitHub リポジトリ右側の **「Cite this repository」** からも引用形式をコピーできます）。
+
+- **簡易表記例（記事・図表のキャプション等）**:
+  ```text
+  データ処理・可視化には Python ライブラリ jma-gpv (https://pypi.org/project/jma-gpv/) を使用
+  ```
+- **BibTeX 例**:
+  ```bibtex
+  @software{tomi_jma_gpv,
+    author  = {TOMI, Yoichi},
+    title   = {jma-gpv: A Python library for reading, analyzing, and visualizing JMA GPV data},
+    version = {0.1.3},
+    year    = {2026},
+    url     = {https://github.com/tomiyoichi/jma-gpv}
+  }
+  ```
+
+> ※ 気象庁が配信する元データ・サンプルデータを利用・公開する際は、気象庁の利用規約（出典明記など）にも従ってください。
+
 ## ライセンス
 
 MIT License（詳細は `LICENSE` を参照してください）。
