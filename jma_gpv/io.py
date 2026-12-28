@@ -15,7 +15,7 @@ except (ValueError, KeyError):
     pass
 
 from .decoders.bufr4 import decode_jma_ryuiki_bufr4, inspect_bufr4_file
-from .decoders.grib2_rle import decode_jma_rle_grib2
+from .decoders.grib2_rle import decode_jma_rle_grib2, decode_jma_rle_grib2_all
 from .decoders.grib2_scan import extract_grib2_subset, scan_grib_file
 from .exceptions import (
     JmaDependencyError,
@@ -298,6 +298,106 @@ def inspect_file(
     raise JmaFormatError(f"検査可能な気象データ（GRIB/BUFR/Shapefile）が見つかりません: {path}")
 
 
+def _find_concat_dim(group: list[xr.Dataset]) -> str | None:
+    """同一変数群が複数ハイパーキューブに分断された際の結合軸を推定する。"""
+    for cand in ("step", "time", "valid_time", "level", "number"):
+        if not all(cand in d.coords or cand in d.dims for d in group):
+            continue
+        if any(cand in d.dims for d in group):
+            return cand
+        vals: list[Any] = []
+        for d in group:
+            v = d.coords[cand].values
+            vals.append(v.item() if v.ndim == 0 else tuple(v.ravel().tolist()))
+        if len(set(vals)) > 1:
+            return cand
+    return None
+
+
+def _combine_cfgrib_datasets(ds_list: list[xr.Dataset]) -> xr.Dataset:
+    """cfgrib.open_datasets() が返した複数ハイパーキューブを、時刻・step 軸を落とさずに統合する。"""
+    if len(ds_list) == 1:
+        return ds_list[0]
+
+    grouped: dict[tuple[str, ...], list[xr.Dataset]] = {}
+    for d in ds_list:
+        key = tuple(sorted(str(v) for v in d.data_vars))
+        grouped.setdefault(key, []).append(d)
+
+    combined_groups: list[xr.Dataset] = []
+    for group in grouped.values():
+        if len(group) == 1:
+            combined_groups.append(group[0])
+            continue
+        concat_dim = _find_concat_dim(group)
+        if concat_dim is not None:
+            try:
+                expanded = [
+                    d if concat_dim in d.dims else d.expand_dims(concat_dim)
+                    for d in group
+                ]
+                merged = xr.concat(
+                    expanded,
+                    dim=concat_dim,
+                    coords="different",
+                    compat="equals",
+                    join="outer",
+                    combine_attrs="override",
+                )
+                if concat_dim in merged.coords:
+                    try:
+                        merged = merged.sortby(concat_dim)
+                    except Exception:
+                        pass
+                combined_groups.append(merged)
+                continue
+            except Exception:
+                pass
+        try:
+            combined_groups.append(xr.merge(group, compat="override", join="outer"))
+        except Exception:
+            combined_groups.append(group[0])
+
+    if len(combined_groups) == 1:
+        return combined_groups[0]
+
+    try:
+        return xr.merge(combined_groups, compat="override", join="outer")
+    except Exception:
+        return max(
+            combined_groups,
+            key=lambda d: (
+                int("number" in d.dims),
+                int("step" in d.dims or "time" in d.dims),
+                sum(d.sizes.values()),
+            ),
+        )
+
+
+def _should_use_rle_decoder(
+    df_scan: pd.DataFrame,
+    resolved_keys: Sequence[tuple[int, int, int]] | None,
+) -> bool:
+    """テンプレート 5.200/7.200 ランレングスデコーダを使うべきか判定する。
+
+    標準 GRIB2 (drt_num != 200) と RLE (drt_num == 200) が混在するファイル
+    （例: MSM ガイダンス）では、指定された変数群がすべて RLE の場合のみ RLE
+    デコーダを使い、標準 GRIB2 変数または変数未指定時は cfgrib 側へ流す。
+    """
+    if df_scan.empty or "drt_num" not in df_scan.columns:
+        return False
+    if resolved_keys:
+        key_set = set(resolved_keys)
+        mask = [
+            (int(d), int(c), int(n)) in key_set
+            for d, c, n in zip(df_scan["discipline"], df_scan["param_cat"], df_scan["param_num"])
+        ]
+        df_match = df_scan.loc[mask]
+        if not df_match.empty:
+            return bool((df_match["drt_num"] == 200).all())
+    return bool((df_scan["drt_num"] == 200).all())
+
+
 def load_dataset(
     path: str | Path,
     *,
@@ -309,8 +409,8 @@ def load_dataset(
     bbox: BBox | str | None = None,
     wrap_lon_180: bool = False,
     memory_guard_mb: float = 80.0,
-    field_index: int = 0,
-    file_index: int = 0,
+    field_index: int | None = None,
+    file_index: int | None = None,
     missing_level: int | None = 0,
 ) -> xr.Dataset:
     """気象庁データ（GRIB2標準 / RLE / GRIB1 / BUFR4 / アーカイブ）を統一座標の xarray.Dataset として読み込む。"""
@@ -322,30 +422,6 @@ def load_dataset(
         bufrs = filter_bufr_files(files)
 
         if gribs:
-            if file_index >= len(gribs):
-                raise JmaVariableNotFoundError(f"file_index={file_index} が範囲外です（検出ファイル数: {len(gribs)}）")
-            target = sess.ensure_ascii_path(gribs[file_index])
-            df_scan = scan_grib_file(target)
-
-            # テンプレート 5.200 / 7.200 ランレングス圧縮
-            if not df_scan.empty and (df_scan["drt_num"] == 200).any():
-                da, meta = decode_jma_rle_grib2(target, field_index=field_index, missing_level=missing_level)
-                spec = resolve_param(
-                    int(meta.get("discipline", 0)),
-                    int(meta.get("param_cat", 1)),
-                    int(meta.get("param_num", 200)),
-                    product_code=info.product_code,
-                )
-                da = da.rename(spec.short_name)
-                da.attrs["jma_name_ja"] = spec.name_ja
-                da.attrs["units"] = spec.units
-                da.attrs["recommended_cmap"] = spec.recommended_cmap
-                ds = da.to_dataset()
-                ds = _enrich_dataset_attrs(ds, info, df_scan)
-                return _slice_dataset_bbox(ds, bbox) if bbox is not None else ds
-
-            # 標準 GRIB2 / 大容量アンサンブル GRIB2
-            size_mb = target.stat().st_size / (1024 * 1024)
             resolved_keys: list[tuple[int, int, int]] | None = list(param_keys) if param_keys else None
             if resolved_keys is None and variables:
                 k_acc: list[tuple[int, int, int]] = []
@@ -354,10 +430,131 @@ def load_dataset(
                 if k_acc:
                     resolved_keys = k_acc
 
+            if file_index is not None:
+                if file_index < 0 or file_index >= len(gribs):
+                    raise JmaVariableNotFoundError(
+                        f"file_index={file_index} が範囲外です（検出ファイル数: {len(gribs)}）"
+                    )
+                target = sess.ensure_ascii_path(gribs[file_index])
+                df_scan = scan_grib_file(target)
+            elif len(gribs) > 1 and resolved_keys:
+                key_set = set(resolved_keys)
+                target = None
+                df_scan = pd.DataFrame()
+                fallback_hit: tuple[Path, pd.DataFrame] | None = None
+                want_pa = [float(lv) * 100.0 for lv in levels] if levels else None
+                for gf in gribs:
+                    cand = sess.ensure_ascii_path(gf)
+                    cand_scan = scan_grib_file(cand)
+                    if cand_scan.empty:
+                        continue
+                    key_mask = [
+                        (int(d), int(c), int(n)) in key_set
+                        for d, c, n in zip(cand_scan["discipline"], cand_scan["param_cat"], cand_scan["param_num"])
+                    ]
+                    if not any(key_mask):
+                        continue
+                    if fallback_hit is None:
+                        fallback_hit = (cand, cand_scan)
+                    if want_pa is not None:
+                        sub = cand_scan.loc[key_mask]
+                        has_lv = any(
+                            int(st) == 100 and pd.notna(sv) and any(abs(float(sv) - p) <= 1.0 for p in want_pa)
+                            for st, sv in zip(sub["surf_type"], sub["surf_val"])
+                        )
+                        if not has_lv:
+                            continue
+                    target = cand
+                    df_scan = cand_scan
+                    break
+                if target is None and fallback_hit is not None:
+                    target, df_scan = fallback_hit
+                if target is None:
+                    raise JmaVariableNotFoundError(
+                        f"指定変数 ({variables or param_keys}) を含む GRIB ファイルが見つかりませんでした"
+                        f"（検出ファイル: {[g.name for g in gribs]}）"
+                    )
+            else:
+                target = sess.ensure_ascii_path(gribs[0])
+                df_scan = scan_grib_file(target)
+
+            # テンプレート 5.200 / 7.200 ランレングス圧縮
+            if _should_use_rle_decoder(df_scan, resolved_keys):
+                rle_scan = df_scan[df_scan["drt_num"] == 200] if not df_scan.empty else df_scan
+                is_tiled_rle = not rle_scan.empty and (
+                    int(rle_scan["lat_range"].replace("", np.nan).dropna().nunique()) > 1
+                    or int(rle_scan["lon_range"].replace("", np.nan).dropna().nunique()) > 1
+                )
+                resolved_bbox = _resolve_bbox(bbox) if bbox is not None else None
+
+                if is_tiled_rle and resolved_bbox is not None:
+                    # 領域分割タイル型 GRIB2（高解像度降水ナウキャスト 250m 等）:
+                    # bbox に重なるタイルだけを高速抽出してモザイク合成する（field_index は時刻ステップ番号として扱う）
+                    rle_items = decode_jma_rle_grib2_all(
+                        target,
+                        param_keys=resolved_keys,
+                        steps=steps,
+                        missing_level=missing_level,
+                        bbox=resolved_bbox,
+                        step_index=field_index,
+                    )
+                elif field_index is not None:
+                    rle_items = [
+                        decode_jma_rle_grib2(
+                            target,
+                            field_index=field_index,
+                            param_keys=resolved_keys,
+                            missing_level=missing_level,
+                        )
+                    ]
+                else:
+                    rle_items = decode_jma_rle_grib2_all(
+                        target,
+                        param_keys=resolved_keys,
+                        steps=steps,
+                        missing_level=missing_level,
+                        bbox=resolved_bbox,
+                    )
+
+                rle_ds_list: list[xr.Dataset] = []
+                for da, meta in rle_items:
+                    spec = resolve_param(
+                        int(meta.get("discipline", 0)),
+                        int(meta.get("param_cat", 1)),
+                        int(meta.get("param_num", 200)),
+                        product_code=info.product_code,
+                    )
+                    da = da.rename(spec.short_name)
+                    da.attrs["jma_name_ja"] = spec.name_ja
+                    da.attrs["units"] = spec.units
+                    da.attrs["recommended_cmap"] = spec.recommended_cmap
+                    rle_ds_list.append(da.to_dataset())
+
+                ds = (
+                    rle_ds_list[0]
+                    if len(rle_ds_list) == 1
+                    else xr.merge(rle_ds_list, compat="override", join="outer")
+                )
+                ds = _enrich_dataset_attrs(ds, info, df_scan)
+                return _slice_dataset_bbox(ds, bbox) if bbox is not None else ds
+
+            # 標準 GRIB2 / 大容量アンサンブル GRIB2
+            size_mb = target.stat().st_size / (1024 * 1024)
+
+            # 単一メッセージ内に多数フィールドを連結したマルチフィールド GRIB2 は
+            # ecCodes/cfgrib で O(N^2) のシーク遅延が起きるため、単一メッセージ列へ事前分割する
+            is_large_multifield = (
+                not df_scan.empty
+                and (df_scan["edition"] == 2).all()
+                and len(df_scan) >= 64
+                and int(df_scan["offset"].nunique()) < len(df_scan) // 2
+            )
+
             need_subset = (
                 (not df_scan.empty and (df_scan["edition"] == 2).all())
                 and (
                     size_mb > memory_guard_mb
+                    or is_large_multifield
                     or resolved_keys is not None
                     or levels is not None
                     or steps is not None
@@ -403,16 +600,11 @@ def load_dataset(
             if not ds_list:
                 raise JmaFormatError(f"cfgrib でデータセットを開けませんでした: {target.name}")
 
-            # 複数ハイパーキューブがある場合は座標互換なものを統合（競合時は代表1つ）
-            if len(ds_list) == 1:
-                ds_out = ds_list[0]
-            else:
-                try:
-                    ds_out = xr.merge(ds_list, compat="override", join="outer")
-                except Exception:
-                    ds_out = next((d for d in ds_list if "number" in d.dims), ds_list[0])
+            # 複数ハイパーキューブがある場合は同一変数の分断 step/time 軸を結合してから統合
+            ds_out = _combine_cfgrib_datasets(ds_list)
 
-            ds_out = _enrich_dataset_attrs(ds_out, info, df_scan)
+            df_scan_attrs = scan_grib_file(open_target) if need_subset else df_scan
+            ds_out = _enrich_dataset_attrs(ds_out, info, df_scan_attrs)
             if variables:
                 keep = [v for v in variables if v in ds_out.data_vars]
                 if keep:
@@ -470,7 +662,10 @@ def to_dataframe(
     else:
         ds = _slice_dataset_bbox(source, bbox) if bbox is not None else source
 
-    df = ds.to_dataframe().reset_index()
+    if not ds.dims:
+        df = ds.expand_dims("__jma_scalar_idx__").to_dataframe().reset_index(drop=True)
+    else:
+        df = ds.to_dataframe().reset_index()
     if drop_na:
         data_cols = [c for c in ds.data_vars if c in df.columns]
         if data_cols:

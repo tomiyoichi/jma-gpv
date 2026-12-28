@@ -252,6 +252,8 @@ def extract_grib2_subset(
                     sec2 = sec_view
                 elif sec_num == 3:
                     sec3 = sec_view
+                    sec6 = None
+                    last_bitmap_sec6 = None
                 elif sec_num == 4 and sec_len >= 22:
                     sec4 = sec_view
                     f_pdt = struct.unpack_from(">H", mv, sec_pos + 7)[0]

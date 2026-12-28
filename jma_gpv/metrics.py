@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Sequence
 
 import numpy as np
@@ -104,6 +105,52 @@ def accum_to_rate(da: xr.DataArray, *, dim: str = "step") -> xr.DataArray:
     return rate
 
 
+def _fast_nanquantiles(
+    da: xr.DataArray,
+    member_dim: str,
+    quantiles: Sequence[float],
+) -> dict[str, xr.DataArray]:
+    """NaN を含む多次元配列でも NumPy の非ベクトル化ループを避けて高速に分位点を算出する。"""
+    if not quantiles:
+        return {}
+
+    axis = da.get_axis_num(member_dim)
+    arr = np.moveaxis(np.asarray(da.values, dtype=np.float64), axis, 0)
+    other_dims = tuple(d for d in da.dims if d != member_dim)
+    other_shape = arr.shape[1:]
+    other_coords = {k: v for k, v in da.coords.items() if member_dim not in v.dims}
+
+    m = arr.shape[0]
+    n_cols = int(np.prod(other_shape)) if other_shape else 1
+    out: dict[str, xr.DataArray] = {}
+
+    if m == 0 or n_cols == 0:
+        for q in quantiles:
+            q_key = f"q{int(round(q * 100)):02d}"
+            out[q_key] = xr.DataArray(np.full(other_shape, np.nan, dtype=np.float64), coords=other_coords, dims=other_dims)
+        return out
+
+    # np.sort は NaN を各列の末尾へ集めるため、非NaN個数 counts で各分位点位置を直接参照できる
+    sorted_2d = np.sort(arr.reshape(m, n_cols), axis=0)
+    counts = np.sum(~np.isnan(sorted_2d), axis=0)
+    valid_mask = counts > 0
+    max_idx = np.maximum(counts - 1, 0)
+    cols = np.arange(n_cols)
+
+    for q in quantiles:
+        q_key = f"q{int(round(q * 100)):02d}"
+        pos = float(q) * max_idx
+        lo = np.floor(pos).astype(np.intp)
+        hi = np.ceil(pos).astype(np.intp)
+        frac = pos - lo
+        v_lo = sorted_2d[lo, cols]
+        v_hi = sorted_2d[hi, cols]
+        res = np.where(valid_mask, v_lo + frac * (v_hi - v_lo), np.nan)
+        out[q_key] = xr.DataArray(res.reshape(other_shape), coords=other_coords, dims=other_dims)
+
+    return out
+
+
 def ensemble_stats(
     da: xr.DataArray,
     *,
@@ -113,15 +160,17 @@ def ensemble_stats(
     """アンサンブル次元に沿って平均・標準偏差・最小・最大・分位点を一括算出する。"""
     if member_dim not in da.dims:
         raise JmaSpatialError(f"アンサンブル次元 '{member_dim}' が存在しません（dims={da.dims}）。")
-    vars_dict: dict[str, xr.DataArray] = {
-        "mean": da.mean(dim=member_dim, skipna=True),
-        "std": da.std(dim=member_dim, skipna=True),
-        "min": da.min(dim=member_dim, skipna=True),
-        "max": da.max(dim=member_dim, skipna=True),
-    }
-    for q in quantiles:
-        q_key = f"q{int(round(q * 100)):02d}"
-        vars_dict[q_key] = da.quantile(q, dim=member_dim, skipna=True).drop_vars("quantile", errors="ignore")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="All-NaN slice encountered", category=RuntimeWarning)
+        warnings.filterwarnings("ignore", message="Mean of empty slice", category=RuntimeWarning)
+        warnings.filterwarnings("ignore", message="Degrees of freedom <= 0", category=RuntimeWarning)
+        vars_dict: dict[str, xr.DataArray] = {
+            "mean": da.mean(dim=member_dim, skipna=True),
+            "std": da.std(dim=member_dim, skipna=True),
+            "min": da.min(dim=member_dim, skipna=True),
+            "max": da.max(dim=member_dim, skipna=True),
+        }
+    vars_dict.update(_fast_nanquantiles(da, member_dim, quantiles))
 
     ds = xr.Dataset(vars_dict, attrs=dict(da.attrs))
     for v in ds.data_vars.values():

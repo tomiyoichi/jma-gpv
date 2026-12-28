@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+import warnings
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,6 +18,7 @@ from matplotlib.colors import BoundaryNorm, ListedColormap
 from matplotlib.figure import Figure
 
 from .exceptions import JmaSpatialError
+from .registry import resolve_param_by_short_name
 from .spatial import extract_point, region_stats, resolve_bbox, subset_bbox
 from .types import BBox
 
@@ -62,9 +64,7 @@ def get_jma_precipitation_cmap(min_threshold: float = 0.5):
     """気象庁配色指針（令和2年7月改訂）に基づく8段階降水強度カラーマップを返す。"""
     bounds = [min_threshold, 1.0, 5.0, 10.0, 20.0, 30.0, 50.0, 80.0]
     colors_7 = ["#f2f2ff", "#a0d2ff", "#218cff", "#0041ff", "#faf500", "#ff9900", "#ff2800"]
-    cmap = ListedColormap(colors_7)
-    cmap.set_under(color="#000000", alpha=0.0)
-    cmap.set_over(color="#b40068")
+    cmap = ListedColormap(colors_7).with_extremes(under=(0.0, 0.0, 0.0, 0.0), over="#b40068")
     norm = BoundaryNorm(bounds, cmap.N)
     return cmap, norm, bounds
 
@@ -73,8 +73,7 @@ def get_jma_kikikuru_cmap():
     """気象庁キキクル（危険度分布）の5段階カラーマップを返す。"""
     bounds = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
     colors = ["#e0e0e0", "#f2e700", "#ff2800", "#aa00aa", "#0c000c"]
-    cmap = ListedColormap(colors)
-    cmap.set_under(color="#000000", alpha=0.0)
+    cmap = ListedColormap(colors).with_extremes(under=(0.0, 0.0, 0.0, 0.0))
     norm = BoundaryNorm(bounds, cmap.N)
     return cmap, norm, [1, 2, 3, 4, 5]
 
@@ -83,11 +82,60 @@ def get_jma_weather_category_cmap():
     """気象庁ガイダンス天気カテゴリ（JMA4.9: 1=晴, 2=曇, 3=雨, 4=雨/雪, 5=雪）カラーマップを返す。"""
     bounds = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
     colors = ["#ff9f1c", "#adb5bd", "#218cff", "#7b2cbf", "#caf0f8"]
-    cmap = ListedColormap(colors)
-    cmap.set_under(color="#000000", alpha=0.0)
-    cmap.set_over(color="#000000", alpha=0.0)
+    cmap = ListedColormap(colors).with_extremes(under=(0.0, 0.0, 0.0, 0.0), over=(0.0, 0.0, 0.0, 0.0))
     norm = BoundaryNorm(bounds, cmap.N)
     return cmap, norm, [1, 2, 3, 4, 5], ["晴れ", "曇り", "雨", "雨/雪", "雪"]
+
+
+# 高分解能雲情報（HCAI）雲型コード (GRIB2 Code Table 4.203 / 仕様 No.13901) の表示順・ラベル・配色
+_JMA_CLOUD_TYPE_ORDER: list[tuple[int, str, Any]] = [
+    (0, "晴天域", (1.0, 1.0, 1.0, 0.0)),
+    (204, "霧・層雲", "#94a3b8"),
+    (3, "層積雲", "#60a5fa"),
+    (4, "積雲", "#34d399"),
+    (202, "中層雲", "#fbbf24"),
+    (201, "上層雲", "#c084fc"),
+    (200, "曇天域", "#cbd5e1"),
+    (1, "積乱雲", "#ef4444"),
+]
+
+
+def get_jma_cloud_type_cmap():
+    """高分解能雲情報（HCAI）雲型（GRIB2 Code Table 4.203）の8分類離散カラーマップを返す。"""
+    codes = [c for c, _, _ in _JMA_CLOUD_TYPE_ORDER]
+    labels = [lbl for _, lbl, _ in _JMA_CLOUD_TYPE_ORDER]
+    colors = [col for _, _, col in _JMA_CLOUD_TYPE_ORDER]
+    cmap = ListedColormap(colors).with_extremes(bad=(0.0, 0.0, 0.0, 0.0))
+    bounds = [i - 0.5 for i in range(len(codes) + 1)]
+    norm = BoundaryNorm(bounds, cmap.N)
+    ticks = list(range(len(codes)))
+    return cmap, norm, ticks, labels, codes
+
+
+def _remap_discrete_codes(arr: np.ndarray, codes: list[int]) -> np.ndarray:
+    """不連続なカテゴリコード配列を 0..N-1 の連続インデックスへ変換する（未知値は NaN）。"""
+    out = np.full(arr.shape, np.nan, dtype=np.float32)
+    finite = np.isfinite(arr)
+    if not np.any(finite):
+        return out
+    rounded = np.rint(arr[finite]).astype(np.int64)
+    mapped = np.full(rounded.shape, np.nan, dtype=np.float32)
+    for idx, code in enumerate(codes):
+        mapped[rounded == code] = float(idx)
+    out[finite] = mapped
+    return out
+
+
+_DARK_CMAPS = frozenset({
+    "plasma",
+    "inferno",
+    "magma",
+    "cividis",
+    "greys_r",
+    "gray",
+    "bone",
+    "kikikuru",
+})
 
 
 def setup_map_axis(
@@ -96,6 +144,7 @@ def setup_map_axis(
     *,
     global_view: bool = False,
     ocean_color: str = "#eef6ff",
+    coastline_halo: bool = False,
 ) -> dict[str, Any]:
     """地図座標軸と海岸線を設定する（Cartopy 優先、未導入時は内蔵ポリゴンへフォールバック）。"""
     if HAS_CARTOPY:
@@ -105,6 +154,9 @@ def setup_map_axis(
         else:
             ax.set_extent(extent, crs=ccrs.PlateCarree())
         ax.add_feature(cfeature.LAND.with_scale(COASTLINE_RESOLUTION), facecolor="#f5f5f0", edgecolor="none", zorder=0)
+        if coastline_halo:
+            # 濃色カラーマップ（plasma/inferno/kikikuru等）上でも海岸線を視認できるよう薄い白縁取りを背面に敷く
+            ax.coastlines(resolution=COASTLINE_RESOLUTION, linewidth=1.4, color="#ffffff", alpha=0.65, zorder=2.9)
         ax.coastlines(resolution=COASTLINE_RESOLUTION, linewidth=0.8, color="#222222", zorder=3)
         gl = ax.gridlines(crs=ccrs.PlateCarree(), draw_labels=True, linewidth=0.4, color="gray", alpha=0.5, linestyle="--")
         gl.top_labels = False
@@ -152,26 +204,29 @@ def _resolve_style(
     vals: np.ndarray,
     vmin: float | None,
     vmax: float | None,
-) -> tuple[Any, Any, list[float] | None, list[str] | None, str]:
-    """style 指定と属性から (cmap, norm, ticks, tick_labels, extend) を決定する。"""
+) -> tuple[Any, Any, list[float] | None, list[str] | None, str, list[int] | None]:
+    """style 指定と属性から (cmap, norm, ticks, tick_labels, extend, discrete_codes) を決定する。"""
     effective = da_attrs.get("recommended_cmap", "viridis") if style == "auto" else style
     if effective == "jma_rain":
         cmap, norm, bounds = get_jma_precipitation_cmap()
-        return cmap, norm, bounds, None, "max"
+        return cmap, norm, bounds, None, "max", None
     if effective == "kikikuru":
         cmap, norm, ticks = get_jma_kikikuru_cmap()
-        return cmap, norm, ticks, ["留意", "注意", "警戒", "危険", "切迫"], "neither"
+        return cmap, norm, ticks, ["留意", "注意", "警戒", "危険", "切迫"], "neither", None
     if effective == "weather_cat":
         cmap, norm, ticks, labels = get_jma_weather_category_cmap()
-        return cmap, norm, ticks, labels, "neither"
+        return cmap, norm, ticks, labels, "neither", None
+    if effective == "cloud_type":
+        cmap, norm, ticks, labels, codes = get_jma_cloud_type_cmap()
+        return cmap, norm, ticks, labels, "neither", codes
     if effective == "diverging":
         finite = vals[np.isfinite(vals)]
         vlim = float(np.nanmax(np.abs(finite))) if finite.size else 1.0
         lo = -vlim if vmin is None else vmin
         hi = vlim if vmax is None else vmax
-        return "RdBu_r", plt.Normalize(vmin=lo, vmax=hi), None, None, "neither"
+        return "RdBu_r", plt.Normalize(vmin=lo, vmax=hi), None, None, "neither", None
     norm = plt.Normalize(vmin=vmin, vmax=vmax) if (vmin is not None or vmax is not None) else None
-    return effective, norm, None, None, "neither"
+    return effective, norm, None, None, "neither", None
 
 
 def plot_map(
@@ -238,7 +293,7 @@ def plot_map(
         vals = da2d.values
         finite_ratio = float(np.isfinite(vals).mean()) if vals.size else 0.0
         use_scatter = (mode == "scatter") or (
-            mode == "auto" and (bool(attrs.get("is_sparse_coastal", False)) or (0.0 < finite_ratio < 0.08))
+            mode == "auto" and (bool(attrs.get("is_sparse_coastal", False)) or (0.0 < finite_ratio < 0.015))
         )
         extent = resolve_bbox(bbox) if bbox is not None else (
             float(np.nanmin(lons_1d)),
@@ -250,11 +305,14 @@ def plot_map(
         mask = np.isfinite(vals)
         lon_pts, lat_pts, val_pts = lon2d[mask], lat2d[mask], vals[mask]
 
-    cmap, norm, ticks, tick_labels, extend = _resolve_style(style, attrs, val_pts, vmin, vmax)
+    cmap, norm, ticks, tick_labels, extend, discrete_codes = _resolve_style(style, attrs, val_pts, vmin, vmax)
 
     disp_name = attrs.get("jma_name_ja", var or (da2d.name if da2d is not None else "value"))
     unit_str = str(attrs.get("units", ""))
-    auto_cbar = f"{disp_name} ({unit_str})" if unit_str else str(disp_name)
+    if tick_labels is not None:
+        auto_cbar = str(disp_name)
+    else:
+        auto_cbar = f"{disp_name} ({unit_str})" if unit_str else str(disp_name)
     auto_title = f"{disp_name} ({slice_tag})" if slice_tag else str(disp_name)
 
     if HAS_CARTOPY:
@@ -263,28 +321,41 @@ def plot_map(
     else:
         subplot_kw = {}
 
+    effective_style = attrs.get("recommended_cmap", "viridis") if style == "auto" else style
+    use_coastline_halo = isinstance(effective_style, str) and effective_style.lower() in _DARK_CMAPS
+
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi, facecolor="white", subplot_kw=subplot_kw)
-    t_kw = setup_map_axis(ax, extent)
+    t_kw = setup_map_axis(ax, extent, coastline_halo=use_coastline_halo)
 
     if use_scatter:
-        order = np.argsort(np.abs(val_pts)) if val_pts.size else np.array([], dtype=int)
+        plot_pts = _remap_discrete_codes(val_pts, discrete_codes) if discrete_codes is not None else val_pts
+        order = np.argsort(np.abs(np.nan_to_num(plot_pts))) if plot_pts.size else np.array([], dtype=int)
+        n_pts = int(plot_pts.size)
+        if n_pts > 20000:
+            scatter_s, scatter_zorder = 1.5, 2
+        elif n_pts > 2000:
+            scatter_s, scatter_zorder = 3.0, 2
+        else:
+            scatter_s, scatter_zorder = 8.0, 4
         mappable = ax.scatter(
             lon_pts[order],
             lat_pts[order],
-            c=val_pts[order],
+            c=plot_pts[order],
             cmap=cmap,
             norm=norm,
-            s=8,
+            s=scatter_s,
             edgecolors="none",
-            zorder=4,
+            zorder=scatter_zorder,
             **t_kw,
         )
     elif mode == "contourf":
         assert da2d is not None
-        mappable = ax.contourf(lons_1d, lats_1d, da2d.values, cmap=cmap, norm=norm, zorder=2, **t_kw)
+        plot_vals = _remap_discrete_codes(da2d.values, discrete_codes) if discrete_codes is not None else da2d.values
+        mappable = ax.contourf(lons_1d, lats_1d, plot_vals, cmap=cmap, norm=norm, zorder=2, **t_kw)
     else:
         assert da2d is not None
-        mappable = ax.pcolormesh(lons_1d, lats_1d, da2d.values, cmap=cmap, norm=norm, shading="auto", zorder=2, **t_kw)
+        plot_vals = _remap_discrete_codes(da2d.values, discrete_codes) if discrete_codes is not None else da2d.values
+        mappable = ax.pcolormesh(lons_1d, lats_1d, plot_vals, cmap=cmap, norm=norm, shading="auto", zorder=2, **t_kw)
 
     if contour_da is not None:
         c2d, _ = _select_2d_slice(subset_bbox(contour_da, bbox) if bbox is not None else contour_da)
@@ -393,6 +464,39 @@ def _extract_time_axis(da: xr.DataArray, tz: str | None) -> tuple[Any, str]:
     return np.arange(da.size), "index"
 
 
+def _resolve_categorical_labels(var_name: str | None, attrs: dict[str, Any] | None = None) -> dict[int, str] | None:
+    """変数名や属性からカテゴリ変数（天気カテゴリ等）の {コード: ラベル} 辞書を取得する。"""
+    if attrs and isinstance(attrs.get("jma_categories"), dict) and attrs["jma_categories"]:
+        return {int(k): str(v) for k, v in attrs["jma_categories"].items()}
+    if var_name:
+        spec = resolve_param_by_short_name(var_name)
+        if spec is not None and spec.is_categorical and spec.categories:
+            return {int(k): str(v) for k, v in spec.categories.items()}
+    return None
+
+
+def _apply_categorical_yaxis(ax: Axes, categories: dict[int, str], plotted_values: list[np.ndarray]) -> None:
+    """離散カテゴリ変数の縦軸を整数目盛り・日本語ラベルに設定する。"""
+    finite_vals: set[int] = set()
+    for arr in plotted_values:
+        valid = arr[np.isfinite(arr)]
+        if valid.size:
+            finite_vals.update(int(round(float(v))) for v in valid)
+    # 欠測センチネル（255 等）は実データに現れない限り縦軸目盛りから除外する
+    tick_items = sorted(
+        (k, v)
+        for k, v in categories.items()
+        if not (k >= 250 and "欠測" in v and k not in finite_vals)
+    )
+    if not tick_items:
+        return
+    ticks = [k for k, _ in tick_items]
+    labels = [f"{k}: {v}" for k, v in tick_items]
+    ax.set_yticks(ticks)
+    ax.set_yticklabels(labels)
+    ax.set_ylim(min(ticks) - 0.4, max(ticks) + 0.4)
+
+
 def plot_timeseries(
     data: xr.Dataset | xr.DataArray | pd.DataFrame,
     *,
@@ -400,7 +504,7 @@ def plot_timeseries(
     points: dict[str, tuple[float, float]] | None = None,
     bbox: BBox | str | None = None,
     agg: Literal["mean", "max", "min", "p90"] = "mean",
-    kind: Literal["auto", "line", "bar"] = "auto",
+    kind: Literal["auto", "line", "bar", "step"] = "auto",
     tz: str | None = "Asia/Tokyo",
     thresholds: list[tuple[float, str, str]] | None = None,
     title: str | None = None,
@@ -413,15 +517,24 @@ def plot_timeseries(
     """指定地点（単一／複数）または矩形領域集計の時系列グラフを描画する。"""
     setup_japanese_font()
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi, facecolor="white")
+    cat_labels: dict[int, str] | None = None
+    plotted_arrays: list[np.ndarray] = []
 
     if isinstance(data, pd.DataFrame):
         time_col = "valid_time" if "valid_time" in data.columns else ("step_hours" if "step_hours" in data.columns else data.columns[0])
         val_col = var or next((c for c in data.columns if c != time_col), data.columns[-1])
         x = data[time_col]
         y = data[val_col]
-        use_bar = kind == "bar" or (kind == "auto" and any(k in val_col.lower() for k in ("tp", "rain", "snow", "prate")))
+        cat_labels = _resolve_categorical_labels(val_col)
+        use_step = kind == "step" or (kind == "auto" and cat_labels is not None)
+        use_bar = kind == "bar" or (
+            kind == "auto" and not use_step and any(k in val_col.lower() for k in ("tp", "rain", "snow", "prate"))
+        )
+        plotted_arrays.append(np.asarray(y, dtype=float))
         if use_bar:
             ax.bar(x, y, width=0.03 if pd.api.types.is_datetime64_any_dtype(x) else 0.7, alpha=0.8, label=val_col)
+        elif use_step:
+            ax.plot(x, y, drawstyle="steps-post", marker="o", markersize=4, linewidth=1.8, alpha=0.9, label=val_col)
         else:
             ax.plot(x, y, marker="o", linewidth=1.8, label=val_col)
         xlabel = time_col
@@ -436,9 +549,13 @@ def plot_timeseries(
 
         disp_name = str(da.attrs.get("jma_name_ja", da.name or "value"))
         unit_str = str(da.attrs.get("units", ""))
-        auto_ylabel = f"{disp_name} ({unit_str})" if unit_str else disp_name
+        cat_labels = _resolve_categorical_labels(str(da.name or ""), da.attrs)
+        auto_ylabel = disp_name if (cat_labels is not None or not unit_str) else f"{disp_name} ({unit_str})"
+        use_step = kind == "step" or (kind == "auto" and cat_labels is not None)
         use_bar = kind == "bar" or (
-            kind == "auto" and (da.attrs.get("recommended_cmap") == "jma_rain" or any(k in str(da.name).lower() for k in ("tp", "rain", "snow", "prate")))
+            kind == "auto"
+            and not use_step
+            and (da.attrs.get("recommended_cmap") == "jma_rain" or any(k in str(da.name).lower() for k in ("tp", "rain", "snow", "prate")))
         )
 
         series_dict: dict[str, tuple[Any, np.ndarray]] = {}
@@ -462,15 +579,21 @@ def plot_timeseries(
             auto_title = f"{disp_name} の時系列"
 
         for label, (x_vals, y_vals) in series_dict.items():
+            plotted_arrays.append(y_vals)
             if use_bar and len(series_dict) == 1:
                 width = 0.03 if isinstance(x_vals, (pd.DatetimeIndex, pd.Series)) and pd.api.types.is_datetime64_any_dtype(x_vals) else 0.7
                 ax.bar(x_vals, y_vals, width=width, alpha=0.82, label=label)
+            elif use_step:
+                ax.plot(x_vals, y_vals, drawstyle="steps-post", marker="o", markersize=4, linewidth=1.8, alpha=0.9, label=label)
             else:
                 ax.plot(x_vals, y_vals, marker="o", markersize=4, linewidth=1.8, label=label)
 
         if isinstance(next(iter(series_dict.values()))[0], pd.DatetimeIndex):
             ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M", tz=next(iter(series_dict.values()))[0].tz))
             fig.autofmt_xdate()
+
+    if cat_labels is not None:
+        _apply_categorical_yaxis(ax, cat_labels, plotted_arrays)
 
     if thresholds:
         for val, tlabel, color in thresholds:
@@ -533,9 +656,12 @@ def plot_ensemble_plume(
     sub = sub.transpose(member_dim, time_dim)
     x_vals, xlabel = _extract_time_axis(sub.isel({member_dim: 0}), tz)
     mat = sub.values.astype(float)  # (n_members, n_times)
-    mean_v = np.nanmean(mat, axis=0)
-    p10 = np.nanpercentile(mat, 10, axis=0)
-    p90 = np.nanpercentile(mat, 90, axis=0)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="All-NaN slice encountered", category=RuntimeWarning)
+        warnings.filterwarnings("ignore", message="Mean of empty slice", category=RuntimeWarning)
+        mean_v = np.nanmean(mat, axis=0)
+        p10 = np.nanpercentile(mat, 10, axis=0)
+        p90 = np.nanpercentile(mat, 90, axis=0)
 
     disp_name = str(da.attrs.get("jma_name_ja", da.name or "value"))
     unit_str = str(da.attrs.get("units", ""))

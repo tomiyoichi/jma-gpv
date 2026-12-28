@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jma-gpv"
-version = "0.1.3"
+version = "0.1.4"
 description = "気象庁 GPV（GRIB2標準・RLE・BUFR4・Shapefile）汎用判読・解析・可視化ライブラリ"
 readme = "README.md"
 license = { file = "LICENSE" }

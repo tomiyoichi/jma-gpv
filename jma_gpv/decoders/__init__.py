@@ -4,6 +4,7 @@ from .bufr4 import decode_jma_ryuiki_bufr4, inspect_bufr4_file
 from .grib2_rle import (
     decode_jma_rle_codes,
     decode_jma_rle_grib2,
+    decode_jma_rle_grib2_all,
     map_levels_to_physical_values,
 )
 from .grib2_scan import (
@@ -21,6 +22,7 @@ __all__ = [
     "decode_jma_rle_codes",
     "map_levels_to_physical_values",
     "decode_jma_rle_grib2",
+    "decode_jma_rle_grib2_all",
     "inspect_bufr4_file",
     "decode_jma_ryuiki_bufr4",
 ]
