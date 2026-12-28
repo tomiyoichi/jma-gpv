@@ -119,6 +119,7 @@ _SAMPLE_KEYWORD_RULES: list[tuple[str, str]] = [
 _BASE_PARAM_MAP: dict[tuple[int, int, int], ParamSpec] = {
     (0, 0, 0): ParamSpec("t", "気温", "K", "RdYlBu_r"),
     (0, 0, 6): ParamSpec("dpt", "露点温度", "K", "YlGnBu"),
+    (0, 1, 0): ParamSpec("q", "比湿", "kg/kg", "YlGnBu"),
     (0, 1, 1): ParamSpec("r", "相対湿度", "%", "YlGnBu"),
     (0, 1, 8): ParamSpec("tp", "降水量", "mm", "jma_rain", spec_ref="気象庁配色指針"),
     (0, 1, 11): ParamSpec("sde", "積雪深", "m", "PuBu"),
@@ -131,7 +132,11 @@ _BASE_PARAM_MAP: dict[tuple[int, int, int], ParamSpec] = {
     (0, 3, 0): ParamSpec("sp", "地上気圧", "Pa", "viridis"),
     (0, 3, 1): ParamSpec("prmsl", "海面更正気圧", "Pa", "viridis"),
     (0, 3, 5): ParamSpec("gh", "ジオポテンシャル高度", "gpm", "viridis"),
+    (0, 4, 7): ParamSpec("dswrf", "下向き短波放射フラックス", "W/m^2", "inferno"),
     (0, 6, 1): ParamSpec("tcc", "全雲量", "%", "Greys_r"),
+    (0, 6, 3): ParamSpec("lcc", "下層雲量", "%", "Greys_r"),
+    (0, 6, 4): ParamSpec("mcc", "中層雲量", "%", "Greys_r"),
+    (0, 6, 5): ParamSpec("hcc", "上層雲量", "%", "Greys_r"),
     (0, 19, 0): ParamSpec("vis", "視程", "m", "YlOrBr_r"),
     (0, 191, 192): ParamSpec(
         "wx_cat",
@@ -154,8 +159,19 @@ _BASE_PARAM_MAP: dict[tuple[int, int, int], ParamSpec] = {
     ),
 }
 
+# 地上高度面 (surf_type=103: heightAboveGround) での変数名上書き辞書
+# キー: ((discipline, param_cat, param_num), surf_type)
+_SURFACE_PARAM_OVERRIDES: dict[tuple[tuple[int, int, int], int], ParamSpec] = {
+    ((0, 0, 0), 103): ParamSpec("t2m", "地上気温", "K", "RdYlBu_r"),
+    ((0, 1, 1), 103): ParamSpec("r2m", "地上相対湿度", "%", "YlGnBu"),
+    ((0, 2, 2), 103): ParamSpec("u10", "地上東西風", "m/s", "RdBu_r"),
+    ((0, 2, 3), 103): ParamSpec("v10", "地上南北風", "m/s", "RdBu_r"),
+}
+
 # プロダクト固有の上書き辞書: (product_code, discipline, param_cat, param_num) -> ParamSpec
 _PRODUCT_PARAM_OVERRIDES: dict[tuple[str, int, int, int], ParamSpec] = {}
+
+_FALLBACK_PARAM_RE = re.compile(r"^p_(\d+)_(\d+)_(\d+)$", re.IGNORECASE)
 
 
 def register_local_param(
@@ -177,14 +193,21 @@ def resolve_param(
     param_num: int,
     *,
     product_code: str | None = None,
+    surf_type: int | None = None,
+    surf_val: float | None = None,
     eccodes_short_name: str | None = None,
     eccodes_units: str | None = None,
 ) -> ParamSpec:
-    """(discipline, param_cat, param_num) から日本語名・単位・推奨カラーマップを解決する。"""
+    """(discipline, param_cat, param_num) と面種別から変数名・日本語名・単位・推奨カラーマップを解決する。"""
     if product_code:
         ov = _PRODUCT_PARAM_OVERRIDES.get((product_code.upper(), discipline, param_cat, param_num))
         if ov is not None:
             return ov
+
+    if surf_type is not None:
+        surf_ov = _SURFACE_PARAM_OVERRIDES.get(((discipline, param_cat, param_num), int(surf_type)))
+        if surf_ov is not None:
+            return surf_ov
 
     spec = _BASE_PARAM_MAP.get((discipline, param_cat, param_num))
     if spec is not None:
@@ -213,6 +236,7 @@ def resolve_param_by_short_name(
         "pmsl": "prmsl",
         "z": "gh",
         "avg_zos": "zos",
+        "sdswrf": "dswrf",
     }
     target = aliases.get(low, low)
     for spec in _BASE_PARAM_MAP.values():
@@ -230,7 +254,11 @@ def resolve_param_by_short_name(
 
 
 def lookup_param_keys_by_name(var_name: str) -> list[tuple[int, int, int]]:
-    """短縮変数名（'t2m', 'tp', 'prmsl', 'tide_pred' 等）に対応する GRIB2 (disc, cat, num) 候補を返す。"""
+    """短縮変数名（'t2m', 'tp', 'prmsl', 'tide_pred', 'p_0_6_4' 等）に対応する GRIB2 (disc, cat, num) 候補を返す。"""
+    m = _FALLBACK_PARAM_RE.match(var_name.strip())
+    if m:
+        return [(int(m.group(1)), int(m.group(2)), int(m.group(3)))]
+
     low = var_name.lower()
     aliases: dict[str, str] = {
         "t2m": "t",
@@ -241,6 +269,7 @@ def lookup_param_keys_by_name(var_name: str) -> list[tuple[int, int, int]]:
         "pmsl": "prmsl",
         "z": "gh",
         "rain": "tp",
+        "sdswrf": "dswrf",
     }
     target = aliases.get(low, low)
     keys = [k for k, v in _BASE_PARAM_MAP.items() if v.short_name.lower() == target]

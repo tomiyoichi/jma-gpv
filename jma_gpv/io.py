@@ -112,11 +112,17 @@ def _enrich_dataset_attrs(
             disc = int(da.attrs.get("GRIB_discipline", first_disc)) if str(da.attrs.get("GRIB_discipline", "")).lstrip("-").isdigit() else 0
             pcat = int(da.attrs["GRIB_parameterCategory"])
             pnum = int(da.attrs["GRIB_parameterNumber"])
+            inferred_surf_type = (
+                103
+                if (str(da.attrs.get("GRIB_typeOfLevel", "")) == "heightAboveGround" or vname in ("t2m", "r2m", "u10", "v10"))
+                else None
+            )
             spec = resolve_param(
                 disc,
                 pcat,
                 pnum,
                 product_code=info.product_code,
+                surf_type=inferred_surf_type,
                 eccodes_short_name=raw_sname,
                 eccodes_units=raw_units,
             )
@@ -166,8 +172,52 @@ def _open_cfgrib_datasets(path: Path, *, wrap_lon_180: bool = False) -> list[xr.
     return loaded
 
 
-def inspect_file(path: str | Path, *, max_messages: int | None = None) -> pd.DataFrame:
-    """全データをデコードせずにファイル／アーカイブ内の格納要素メタデータを一覧化する。"""
+def _summarize_grib_inspection(df_raw: pd.DataFrame) -> pd.DataFrame:
+    """全メッセージ一覧から load_dataset() の引数にそのまま渡せる要約表を生成する。"""
+    rows: list[dict[str, Any]] = []
+    group_cols = ["file_index", "file_name", "variable", "name_ja", "units", "param_key"]
+    for (fidx, fname, var, name_ja, units, pkey), g in df_raw.groupby(group_cols, sort=False, dropna=False):
+        lev_vals = g["level_hpa"].dropna().unique().tolist()
+        levels_hpa = sorted(
+            (int(v) if float(v).is_integer() else round(float(v), 2) for v in lev_vals),
+            reverse=True,
+        )
+        step_vals = sorted({int(s) for s in g["forecast_time"].dropna() if int(s) >= 0})
+        member_vals = sorted({int(m) for m in g["pert_num"].dropna() if int(m) >= 0})
+        rows.append(
+            {
+                "file_index": int(fidx),
+                "file_name": str(fname),
+                "variable": str(var),
+                "name_ja": str(name_ja),
+                "units": str(units),
+                "param_key": pkey,
+                "levels_hpa": levels_hpa,
+                "steps": step_vals,
+                "members": member_vals,
+                "n_fields": int(len(g)),
+                "lat_range": str(g["lat_range"].iloc[0]),
+                "lon_range": str(g["lon_range"].iloc[0]),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def inspect_file(
+    path: str | Path,
+    *,
+    summary: bool = True,
+    max_messages: int | None = None,
+) -> pd.DataFrame:
+    """全データをデコードせずにファイル／アーカイブ内の格納要素メタデータを一覧化する。
+
+    Args:
+        path: 検査対象のファイルまたはアーカイブパス。
+        summary: True（デフォルト）のとき、``load_dataset()`` の各引数
+            （``file_index``, ``variables``, ``param_keys``, ``levels``, ``steps``, ``members``）
+            にそのまま渡せる変数単位の要約表を返す。False のときは全メッセージ詳細行を返す。
+        max_messages: 1 ファイルあたりの最大走査メッセージ数（None で全件）。
+    """
     info = identify_file(path, inspect_archive=True)
 
     with JmaSession() as sess:
@@ -178,23 +228,41 @@ def inspect_file(path: str | Path, *, max_messages: int | None = None) -> pd.Dat
 
         if gribs:
             parts: list[pd.DataFrame] = []
-            for gf in gribs:
+            for file_idx, gf in enumerate(gribs):
                 df = scan_grib_file(gf, max_messages=max_messages)
                 if df.empty:
                     continue
                 df.insert(0, "file_name", gf.name)
+                df.insert(0, "file_index", file_idx)
                 specs = [
-                    resolve_param(int(r.discipline), int(r.param_cat), int(r.param_num), product_code=info.product_code)
+                    resolve_param(
+                        int(r.discipline),
+                        int(r.param_cat),
+                        int(r.param_num),
+                        product_code=info.product_code,
+                        surf_type=int(r.surf_type) if int(r.surf_type) >= 0 else None,
+                        surf_val=float(r.surf_val) if pd.notna(r.surf_val) else None,
+                    )
                     for r in df.itertuples()
                 ]
-                df["short_name"] = [s.short_name for s in specs]
+                df["variable"] = [s.short_name for s in specs]
+                df["short_name"] = df["variable"]
                 df["name_ja"] = [s.name_ja for s in specs]
                 df["units"] = [s.units for s in specs]
+                df["param_key"] = list(zip(df["discipline"].astype(int), df["param_cat"].astype(int), df["param_num"].astype(int)))
+                df["level_hpa"] = np.where(df["surf_type"] == 100, df["surf_val"] / 100.0, np.nan)
                 parts.append(df)
-            return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+            if not parts:
+                return pd.DataFrame()
+            df_all = pd.concat(parts, ignore_index=True)
+            return _summarize_grib_inspection(df_all) if summary else df_all
 
         if bufrs:
-            parts = [inspect_bufr4_file(bf) for bf in bufrs]
+            parts = []
+            for file_idx, bf in enumerate(bufrs):
+                bdf = inspect_bufr4_file(bf)
+                bdf.insert(0, "file_index", file_idx)
+                parts.append(bdf)
             return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
         if shps:
@@ -203,10 +271,11 @@ def inspect_file(path: str | Path, *, max_messages: int | None = None) -> pd.Dat
             except ImportError as exc:
                 raise JmaDependencyError("Shapefile の検査には geopandas が必要です (`pip install geopandas`)。") from exc
             rows = []
-            for sf in shps:
+            for file_idx, sf in enumerate(shps):
                 gdf = gpd.read_file(sf, rows=5)
                 rows.append(
                     {
+                        "file_index": file_idx,
                         "file_name": sf.name,
                         "crs": str(gdf.crs),
                         "columns": ", ".join(c for c in gdf.columns if c != "geometry"),

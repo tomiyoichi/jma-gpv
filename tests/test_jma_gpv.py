@@ -63,6 +63,22 @@ def test_resolve_local_params() -> None:
     assert wx.is_categorical is True
     assert wx.categories is not None and wx.categories[1] == "晴れ"
 
+    # 面種別 (surf_type) による t / t2m, u / u10 等の解決
+    assert jg.resolve_param(0, 0, 0, surf_type=100).short_name == "t"
+    t2m = jg.resolve_param(0, 0, 0, surf_type=103)
+    assert t2m.short_name == "t2m" and t2m.name_ja == "地上気温"
+    assert jg.resolve_param(0, 2, 2, surf_type=103).short_name == "u10"
+    assert jg.resolve_param(0, 2, 3, surf_type=103).short_name == "v10"
+    assert jg.resolve_param(0, 1, 1, surf_type=103).short_name == "r2m"
+
+    # 追加された標準パラメータ（雲量・短波放射・比湿）および p_d_c_n 逆引き
+    assert jg.resolve_param(0, 6, 3).short_name == "lcc"
+    assert jg.resolve_param(0, 6, 4).short_name == "mcc"
+    assert jg.resolve_param(0, 6, 5).short_name == "hcc"
+    assert jg.resolve_param(0, 4, 7).short_name == "dswrf"
+    assert jg.resolve_param(0, 1, 0).short_name == "q"
+    assert jg.registry.lookup_param_keys_by_name("p_0_6_4") == [(0, 6, 4)]
+
 
 def test_jis_mesh_roundtrip() -> None:
     lat0, lon0 = 35.6812, 139.7671

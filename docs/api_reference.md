@@ -1,4 +1,4 @@
-# `jma_gpv` API リファレンスマニュアル (v0.1.1)
+# `jma_gpv` API リファレンスマニュアル (v0.1.2)
 
 本ドキュメントは `jma_gpv` パッケージが提供するすべての公開関数・クラス・低水準デコーダについて、シグネチャ、引数（必須／任意・型・デフォルト値）、戻り値、機能解説、サンプルコード、注意事項を網羅した API リファレンスです。
 
@@ -98,6 +98,8 @@ jg.resolve_param(
     param_num: int,
     *,
     product_code: str | None = None,
+    surf_type: int | None = None,
+    surf_val: float | None = None,
     eccodes_short_name: str | None = None,
     eccodes_units: str | None = None,
 ) -> ParamSpec
@@ -109,16 +111,21 @@ jg.resolve_param(
   | `param_cat` | 必須 | `int` | — | GRIB2 第4節 parameterCategory |
   | `param_num` | 必須 | `int` | — | GRIB2 第4節 parameterNumber |
   | `product_code` | 任意（キーワード専用） | `str \| None` | `None` | プロダクト固有上書き辞書を参照する際のコード（例: `"TAKASHIOGUID"`） |
+  | `surf_type` | 任意（キーワード専用） | `int \| None` | `None` | GRIB2 第4節の面種別（`103`=地上高度面を指定すると `(0,0,0)`→`t2m`, `(0,2,2)`→`u10`, `(0,2,3)`→`v10`, `(0,1,1)`→`r2m` に解決） |
+  | `surf_val` | 任意（キーワード専用） | `float \| None` | `None` | 面高度値（将来の拡張用） |
   | `eccodes_short_name` | 任意（キーワード専用） | `str \| None` | `None` | 未登録番号時のフォールバック変数名 |
   | `eccodes_units` | 任意（キーワード専用） | `str \| None` | `None` | 未登録番号時のフォールバック単位 |
 - **戻り値**: `ParamSpec`
-- **機能解説**: GRIB2 の 3 つ組番号から、日本語名・物理単位・推奨カラーマップ・カテゴリ定義を解決します。`ecCodes` で `unknown` になる気象庁ローカル番号（例: `(10, 3, 201)` → 予測潮位、`(0, 191, 192)` → 天気カテゴリ）も解決されます。
+- **機能解説**: GRIB2 の 3 つ組番号と面種別から、変数名・日本語名・物理単位・推奨カラーマップ・カテゴリ定義を解決します。`ecCodes` で `unknown` になる気象庁ローカル番号（例: `(10, 3, 201)` → 予測潮位、`(0, 191, 192)` → 天気カテゴリ）も解決されます。
 - **サンプルコード**:
   ```python
   spec = jg.resolve_param(10, 3, 201, product_code="TAKASHIOGUID")
   print(spec.short_name, spec.name_ja, spec.units)
+
+  surf_t = jg.resolve_param(0, 0, 0, surf_type=103)
+  print(surf_t.short_name, surf_t.name_ja)  # t2m 地上気温
   ```
-- **注意事項**: 辞書未登録かつ `eccodes_short_name` が `"unknown"` の場合は `p_{disc}_{cat}_{num}` 形式の仮名が返ります。
+- **注意事項**: 辞書未登録かつ `eccodes_short_name` が `"unknown"` の場合は `p_{disc}_{cat}_{num}` 形式の仮名が返ります（`load_dataset(..., variables=["p_0_6_4"])` のようにそのまま逆引き指定も可能です）。
 
 ---
 
@@ -211,19 +218,31 @@ jg.JmaSession(
 
 ### 4.1 `inspect_file`
 ```python
-jg.inspect_file(path: str | Path, *, max_messages: int | None = None) -> pd.DataFrame
+jg.inspect_file(
+    path: str | Path,
+    *,
+    summary: bool = True,
+    max_messages: int | None = None,
+) -> pd.DataFrame
 ```
 - **引数**:
   | 引数名 | 必須/任意 | 型 | デフォルト | 説明 |
   | :--- | :--- | :--- | :--- | :--- |
   | `path` | 必須 | `str \| Path` | — | 検査対象のファイル・アーカイブ・ディレクトリ |
-  | `max_messages` | 任意（キーワード専用） | `int \| None` | `None` | GRIB メッセージ走査上限（大容量ファイルの高速確認用） |
-- **戻り値**: `pd.DataFrame`（GRIB2 では `file_name`, `msg_idx`, `discipline`, `param_cat`, `param_num`, `short_name`, `name_ja`, `units`, `pdt`, `surf_type`, `surf_val`, `forecast_time`, `pert_num`, `ni`, `nj`, `drt_num` 等）
-- **機能解説**: データ本体をデコードせずに、ファイル／アーカイブ内に格納されている全メッセージのメタデータを高速一覧化します。GRIB1/GRIB2/BUFR4/Shapefile に対応。
+  | `summary` | 任意（キーワード専用） | `bool` | `True` | `True` で `load_dataset()` 引数にそのまま渡せる変数単位の要約表、`False` で全メッセージ詳細行を返す |
+  | `max_messages` | 任意（キーワード専用） | `int \| None` | `None` | 1 ファイルあたりの GRIB メッセージ走査上限（大容量ファイルの高速確認用） |
+- **戻り値**: `pd.DataFrame`
+  - **`summary=True`（デフォルト、GRIB）**: `file_index`（→ `file_index=`）, `file_name`, `variable`（→ `variables=[...]`）, `name_ja`, `units`, `param_key`（→ `param_keys=[...]`）, `levels_hpa`（→ `levels=[...]`）, `steps`（→ `steps=[...]`）, `members`（→ `members=[...]`）, `n_fields`（RLE の `field_index` 上限）, `lat_range`, `lon_range`。
+  - **`summary=False`（GRIB 全メッセージ詳細）**: 上記の `file_index`, `variable`, `param_key`, `level_hpa` に加え、`msg_idx`, `edition`, `discipline`, `param_cat`, `param_num`, `pdt`, `surf_type`, `surf_val`, `forecast_time`, `pert_num`, `ni`, `nj`, `drt_num` 等の全ヘッダ列。
+- **機能解説**: データ本体をデコードせずに、ファイル／アーカイブ内に格納されているメタデータを高速一覧化します。デフォルトの `summary=True` では `load_dataset()` の各引数に渡せる値をそのまま確認できます。GRIB1/GRIB2/BUFR4/Shapefile に対応。
 - **サンプルコード**:
   ```python
-  meta_df = jg.inspect_file("data/epsg_jp.zip", max_messages=30)
-  print(meta_df[["short_name", "name_ja", "surf_val", "forecast_time", "pert_num"]].head())
+  # load_dataset() の指定値を一覧確認（デフォルト: summary=True）
+  meta = jg.inspect_file("data/mesmodel_171205.zip")
+  print(meta[["file_index", "variable", "name_ja", "param_key", "levels_hpa", "steps"]].to_string(index=False))
+
+  # 全メッセージのヘッダ詳細を確認したい場合
+  raw_meta = jg.inspect_file("data/epsg_jp.zip", summary=False, max_messages=30)
   ```
 - **注意事項**: Shapefile 検査時は任意依存の `geopandas` が必要です（未導入時は `JmaDependencyError`）。
 
