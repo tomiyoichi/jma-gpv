@@ -108,15 +108,15 @@ def _enrich_dataset_attrs(
             str(da.attrs.get("GRIB_parameterCategory", "")).lstrip("-").isdigit()
             and str(da.attrs.get("GRIB_parameterNumber", "")).lstrip("-").isdigit()
         )
+        inferred_surf_type = (
+            103
+            if (str(da.attrs.get("GRIB_typeOfLevel", "")) == "heightAboveGround" or vname in ("t2m", "r2m", "u10", "v10"))
+            else None
+        )
         if has_grib_nums:
             disc = int(da.attrs.get("GRIB_discipline", first_disc)) if str(da.attrs.get("GRIB_discipline", "")).lstrip("-").isdigit() else 0
             pcat = int(da.attrs["GRIB_parameterCategory"])
             pnum = int(da.attrs["GRIB_parameterNumber"])
-            inferred_surf_type = (
-                103
-                if (str(da.attrs.get("GRIB_typeOfLevel", "")) == "heightAboveGround" or vname in ("t2m", "r2m", "u10", "v10"))
-                else None
-            )
             spec = resolve_param(
                 disc,
                 pcat,
@@ -127,7 +127,11 @@ def _enrich_dataset_attrs(
                 eccodes_units=raw_units,
             )
         elif vname != "unknown" and raw_sname != "unknown":
-            by_name = resolve_param_by_short_name(raw_sname, eccodes_units=raw_units)
+            by_name = resolve_param_by_short_name(
+                raw_sname,
+                surf_type=inferred_surf_type,
+                eccodes_units=raw_units,
+            )
             spec = by_name if by_name is not None else ParamSpec(raw_sname, str(da.attrs.get("long_name", raw_sname)), raw_units)
         else:
             spec = resolve_param(
@@ -145,7 +149,14 @@ def _enrich_dataset_attrs(
             da.attrs["units"] = spec.units
         if spec.is_categorical and spec.categories:
             da.attrs["jma_categories"] = spec.categories
-        if vname == "unknown" and spec.short_name != "unknown" and spec.short_name not in ds.data_vars:
+        # inspect_file() が返す変数名（t2m/r2m/u10/v10/dswrf/tide_pred 等）と Dataset の変数名を一致させる
+        if (
+            spec.short_name not in ("", "unknown")
+            and not spec.short_name.startswith("p_")
+            and vname != spec.short_name
+            and spec.short_name not in ds.data_vars
+            and spec.short_name not in rename_vars.values()
+        ):
             rename_vars[vname] = spec.short_name
 
     if rename_vars:

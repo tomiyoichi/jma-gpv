@@ -1,4 +1,4 @@
-# `jma_gpv` API リファレンスマニュアル (v0.1.2)
+# `jma_gpv` API リファレンスマニュアル (v0.1.3)
 
 本ドキュメントは `jma_gpv` パッケージが提供するすべての公開関数・クラス・低水準デコーダについて、シグネチャ、引数（必須／任意・型・デフォルト値）、戻り値、機能解説、サンプルコード、注意事項を網羅した API リファレンスです。
 
@@ -13,6 +13,7 @@
 7. [地図・時系列・プルーム可視化 (`plot`)](#7-地図時系列プルーム可視化-plot)
 8. [外部フォーマット出力 (`export`)](#8-外部フォーマット出力-export)
 9. [低水準バイナリデコーダ (`decoders`)](#9-低水準バイナリデコーダ-decoders)
+10. [本モジュール独自仕様の API 指定値・出力スキーマ一覧](#10-本モジュール独自仕様の-api-指定値出力スキーマ一覧)
 
 ---
 
@@ -49,6 +50,44 @@
 ---
 
 ## 2. 種別判読・ローカルパラメータ辞書 (`registry`)
+
+### 2.0 変数名 (`variables`) の命名仕様と標準パラメータ対応表
+
+GRIB2 バイナリには文字列の変数名が存在せず、数値コード `(discipline, param_cat, param_num)` と面種別 `surf_type` のみが格納されています。`jma_gpv` の `inspect_file()` および `load_dataset(..., variables=[...])` で使用する変数名は、**本ライブラリ独自の命名仕様**に基づき次の優先順位で決定されます。
+
+1. **プロダクト固有辞書**：`register_local_param(..., product_code=...)` の登録値
+2. **地上高度面（`surf_type=103`）上書き**：`(0,0,0)→t2m`（地上気温）、`(0,1,1)→r2m`（地上相対湿度）、`(0,2,2)→u10`（地上東西風）、`(0,2,3)→v10`（地上南北風）。気象庁 MSM の地上 1.5 m データも `t2m` / `r2m` に統一されます。
+3. **基本辞書（`_BASE_PARAM_MAP`）**：下表の WMO 標準＋気象庁ローカル定義
+4. **未登録フォールバック**：`p_<discipline>_<param_cat>_<param_num>`（例: `p_0_19_200`）。このまま `variables=` に渡して逆引きできます。
+
+| `(disc, cat, num)` | 面種別 (`surf_type`) | `variable` | 日本語名 | 単位 | エイリアス |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(0, 0, 0)` | 等圧面 (`100`) 等 / 地上 (`103`) | `t` / `t2m` | 気温 / 地上気温 | K | — |
+| `(0, 0, 6)` | — | `dpt` | 露点温度 | K | — |
+| `(0, 1, 0)` | — | `q` | 比湿 | kg/kg | — |
+| `(0, 1, 1)` | 等圧面 (`100`) 等 / 地上 (`103`) | `r` / `r2m` | 相対湿度 / 地上相対湿度 | % | — |
+| `(0, 1, 8)` | — | `tp` | 降水量 | mm | `rain` |
+| `(0, 1, 11)` | — | `sde` | 積雪深 | m | — |
+| `(0, 1, 13)` | — | `sdwe` | 降雪量水当量 | kg/m^2 | — |
+| `(0, 1, 52)` | — | `prate` | 降水強度 | mm/h | — |
+| `(0, 1, 200)` | — | `rain_rate` | 降水強度 (RLE) | mm/h | — |
+| `(0, 2, 2)` | 等圧面 (`100`) 等 / 地上 (`103`) | `u` / `u10` | 東西風 / 地上東西風 | m/s | — |
+| `(0, 2, 3)` | 等圧面 (`100`) 等 / 地上 (`103`) | `v` / `v10` | 南北風 / 地上南北風 | m/s | — |
+| `(0, 2, 8)` | — | `w` | 鉛直p速度 | Pa/s | — |
+| `(0, 3, 0)` | — | `sp` | 地上気圧 | Pa | — |
+| `(0, 3, 1)` | — | `prmsl` | 海面更正気圧 | Pa | `msl`, `pmsl` |
+| `(0, 3, 5)` | — | `gh` | ジオポテンシャル高度 | gpm | `z` |
+| `(0, 4, 7)` | — | `dswrf` | 下向き短波放射フラックス | W/m^2 | `sdswrf` |
+| `(0, 6, 1)` | — | `tcc` | 全雲量 | % | — |
+| `(0, 6, 3)` | — | `lcc` | 下層雲量 | % | — |
+| `(0, 6, 4)` | — | `mcc` | 中層雲量 | % | — |
+| `(0, 6, 5)` | — | `hcc` | 上層雲量 | % | — |
+| `(0, 19, 0)` | — | `vis` | 視程 | m | — |
+| `(0, 191, 192)` | — | `wx_cat` | 天気カテゴリ | category | — |
+| `(10, 0, 3)` | — | `swh` | 有義波高 | m | — |
+| `(10, 3, 0)` | — | `sst` | 海面水温 | K | — |
+| `(10, 3, 1)` | — | `zos` | 海面高度 | m | `avg_zos` |
+| `(10, 3, 201)` | — | `tide_pred` | 予測潮位 | m, T.P.基準 | — |
 
 ### 2.1 `identify_file`
 ```python
@@ -880,3 +919,92 @@ df, meta = decode_jma_ryuiki_bufr4(filepath: str | Path) -> tuple[pd.DataFrame, 
 from jma_gpv.decoders import decode_grib2_signed_int32, decode_grib2_signed_int8
 ```
 - **機能解説**: GRIB2 独自の符号・絶対値表現（最上位ビットが符号フラグ）の 32bit / 8bit 整数を Python の符号付き `int` へ変換する補助関数です。
+
+---
+
+## 10. 本モジュール独自仕様の API 指定値・出力スキーマ一覧
+
+本章では、気象庁や GRIB2 の国際規格ではなく、**`jma_gpv` 独自のインターフェース仕様として定義している引数・プリセット・出力列名・属性名**を横断的に整理しています（`variables` の命名仕様とパラメータ対応表は [2.0 節](#20-変数名-variables-の命名仕様と標準パラメータ対応表) を参照してください）。
+
+### 10.1 プロダクトコード (`product_code` / `PRODUCT_CATALOG`)
+
+`identify_file()` の `JmaFileInfo.product_code`、および `resolve_param()` / `register_local_param()` の `product_code=` に指定できる 35 種の独自コードです（大文字・小文字不問）。
+
+| カテゴリ | 指定値 (`product_code`) |
+| :--- | :--- |
+| 数値予報モデル | `"GSM"`, `"MSM"`, `"LFM"`, `"JRA55"`, `"TAIKI30M"` |
+| アンサンブル | `"EPSG"`, `"EPST"`, `"MEPS"`, `"LEPS"`, `"EPSC"` |
+| ガイダンス | `"GSMGUID"`, `"MSMGUID"`, `"MEPSGUID"` |
+| 降水・ナウキャスト・雪 | `"RANAL"`, `"NOWC"`, `"HIGHNOWC"`, `"TORNADO"`, `"THUNDER"`, `"SNOW"` |
+| 指数・キキクル | `"DOJO"`, `"DOSHA"`, `"HYOMEN"`, `"SHINSUI"`, `"RYUIKI"`, `"KOZUI"` |
+| 海洋・波浪・高潮 | `"WFM"`, `"WEM"`, `"JPN"`, `"JPNICE"`, `"TAKASHIO"`, `"TAKASHIOGUID"` |
+| 環境・推計・雲 | `"KOUSA"`, `"UV"`, `"SUIKEI"`, `"HCAI"` |
+
+### 10.2 フォーマット種別 (`FormatType`)
+
+`identify_file()` の `JmaFileInfo.format` が取り得る 7 つの固定値です。
+
+| 値 | 意味 |
+| :--- | :--- |
+| `"grib2_std"` | 標準 GRIB2（単純圧縮・複素圧縮・アンサンブル等、`cfgrib` で読込） |
+| `"grib2_rle"` | 気象庁独自ランレングス圧縮 GRIB2（Template 5.200 / 7.200、独自デコーダで読込） |
+| `"grib1"` | GRIB Edition 1（JRA-55 等） |
+| `"bufr4"` | BUFR Edition 4（流域雨量指数等、独自デコーダで読込） |
+| `"shapefile"` | ESRI Shapefile（洪水危険度分布等、`geopandas` で読込） |
+| `"archive"` | 内部に未対応／判定不能なファイルを含む圧縮アーカイブ |
+| `"unknown"` | 判別不能 |
+
+### 10.3 領域プリセット (`bbox` / `BBOX_PRESETS`)
+
+`load_dataset()`, `subset_bbox()`, `region_stats()`, `plot_map()`, `plot_timeseries()`, `plot_ensemble_plume()`, `to_dataframe()` の `bbox=` には 4 要素タプル `(lon_min, lon_max, lat_min, lat_max)` のほか、以下の 8 種のプリセット名（大文字・小文字不問）を指定できます。
+
+| プリセット名 | `(lon_min, lon_max, lat_min, lat_max)`（度） |
+| :--- | :--- |
+| `"JAPAN"` | `(122.0, 148.0, 24.0, 46.0)` |
+| `"HOKKAIDO"` | `(139.0, 146.5, 41.0, 45.8)` |
+| `"TOHOKU"` | `(138.5, 143.0, 36.8, 41.6)` |
+| `"KANTO"` | `(137.5, 141.5, 34.5, 37.5)` |
+| `"KANSAI"` | `(134.0, 137.0, 33.4, 35.9)` |
+| `"KYUSHU"` | `(128.5, 132.5, 30.8, 34.2)` |
+| `"OKINAWA"` | `(122.5, 131.5, 23.8, 28.5)` |
+| `"N_PACIFIC"` | `(100.0, 260.0, 0.0, 65.0)` |
+
+### 10.4 統一座標名と独自付与属性 (`attrs`)
+
+`load_dataset()` / `standardize_grid_coords()` は `cfgrib` や各フォーマットの差異を吸収し、以下の座標名・並び順・独自属性へ正規化します。
+
+- **統一座標名と並び順**:
+  - `latitude` → **`lat`**（南→北の昇順）
+  - `longitude` → **`lon`**（西→東の昇順、`wrap_lon_180=True` で `-180..180` へ折返し）
+  - `pressure_level` / `isobaricInhPa` → **`level`**（降順：地上 1000 hPa → 上空 100 hPa）
+- **独自付与 `Dataset.attrs`**: `jma_product_code`, `jma_product_name_ja`, `jma_format`, `is_sparse_coastal`
+- **独自付与 `DataArray.attrs`**: `jma_name_ja`, `recommended_cmap`, `is_sparse_coastal`, `jma_categories`（カテゴリ要素時）、および `extract_point()` 実行時に追加される `requested_lat`, `requested_lon`, `extracted_lat`, `extracted_lon`, `distance_km`
+
+### 10.5 空間抽出・JIS メッシュ・統計出力の独自指定値
+
+| 対象関数 | 引数／出力 | 適用可能な値・仕様 |
+| :--- | :--- | :--- |
+| `extract_point()` | `method=` | `"nearest"`（最寄り格子、`skip_nan=True` で `max_dist_km` 以内の有効格子を自動探索）／ `"linear"`（双線形補間） |
+| `mesh_to_latlon()` | `pos=` | `"center"`（メッシュ中心）／ `"sw"`（南西端）／ `"ne"`（北東端） |
+| `latlon_to_mesh()` | `level=` | `1`（1次・4桁）／ `2`（2次・6桁）／ `3`（3次・8桁） |
+| `region_stats()` | 戻り値列名 | `mean`, `std`, `min`, `max`, `valid_count`, `p{int(p)}`（デフォルト `p10`, `p50`, `p90`） |
+| `ensemble_stats()` | 戻り値変数名 | `mean`, `std`, `min`, `max`, `q{XX}`（デフォルト `q10`, `q50`, `q90`） |
+| `exceedance_prob()` | 戻り値変数名 | `prob`（0..1）, `ci_low`, `ci_high`（Wilson 95% 信頼区間）, `n_exceed`, `n_valid` |
+
+### 10.6 可視化 (`plot`) の独自指定値
+
+| 対象関数 | 引数 | 適用可能な値 |
+| :--- | :--- | :--- |
+| `plot_map()` | `mode=` | `"auto"`（疎格子・沿岸データまたは有効格子率 < 8% で自動的に `scatter` 切替）／ `"pcolormesh"` ／ `"contourf"` ／ `"scatter"` |
+| `plot_map()` | `style=` | `"auto"`（`attrs["recommended_cmap"]` を自動選択）／ 独自プリセット `"jma_rain"`（気象庁 8 段階降水）・`"kikikuru"`（キキクル 5 段階）・`"weather_cat"`（天気 5 種）・`"diverging"`（0 中心対称 `RdBu_r`）／ その他任意の Matplotlib カラーマップ名（`"viridis"`, `"RdYlBu_r"`, `"turbo"` 等） |
+| `plot_timeseries()` | `agg=` | `"mean"`, `"max"`, `"min"`, `"p90"`（`bbox` または全域の空間集計時） |
+| `plot_timeseries()` | `kind=` | `"auto"`（降水系変数は棒グラフ、それ以外は折れ線）／ `"line"` ／ `"bar"` |
+| `plot_timeseries()` | `thresholds=` | `(値, ラベル, 色)` の 3 要素タプルリスト（例: `[(0.5, "警戒基準", "#dc2626")]`） |
+
+### 10.7 外部出力 (`export`) の独自指定値
+
+| 対象関数 | 引数／拡張子 | 適用可能な値 |
+| :--- | :--- | :--- |
+| `export_table()` | `path` の拡張子 | `.csv`（UTF-8 BOM 付き `utf-8-sig`）／ `.parquet`・`.pq`（任意依存 `pyarrow` / `fastparquet` が必要） |
+| `export_netcdf()` | `complevel=` | `0`〜`9`（デフォルト `4`。`netCDF4` 未導入環境では `scipy` 非圧縮へフォールバック） |
+| `export_geotiff()` | `crs=` | EPSG コード等の座標参照系文字列（デフォルト `"EPSG:4326"`、緯度は北→南の降順に自動整形） |

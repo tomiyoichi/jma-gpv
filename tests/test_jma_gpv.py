@@ -138,10 +138,10 @@ def test_export_csv_and_netcdf(tmp_path: Path) -> None:
 # ==============================================================================
 @_skipif(not (DATA_DIR / "mesmodel_171205.zip").exists(), reason="MSM sample not found")
 def test_integration_msm_and_metrics() -> None:
-    ds = jg.load_dataset(DATA_DIR / "mesmodel_171205.zip", variables=["t2m"], bbox="KANTO")
-    v0 = list(ds.data_vars)[0]
-    assert ds[v0].attrs["jma_name_ja"] in ("気温", "地上気温")
-    t_c = jg.to_celsius(ds[v0])
+    ds = jg.load_dataset(DATA_DIR / "mesmodel_171205.zip", file_index=1, variables=["sp", "t2m"], bbox="KANTO")
+    assert {"sp", "t2m"}.issubset(set(ds.data_vars))
+    assert ds["t2m"].attrs["jma_name_ja"] == "地上気温"
+    t_c = jg.to_celsius(ds["t2m"])
     assert t_c.attrs["units"] == "℃"
     pt = jg.extract_point(t_c, 35.68, 139.77)
     assert np.isfinite(pt.values).any()

@@ -221,12 +221,16 @@ def resolve_param(
 def resolve_param_by_short_name(
     short_name: str,
     *,
+    surf_type: int | None = None,
     eccodes_units: str | None = None,
 ) -> ParamSpec | None:
     """ecCodes/cfgrib が解決済みの shortName（'t', 't2m', 'gh', 'prmsl' 等）から ParamSpec を引く。"""
     if not short_name or short_name == "unknown":
         return None
     low = short_name.lower()
+    if surf_type == 103:
+        surf_map = {"t": "t2m", "r": "r2m", "u": "u10", "v": "v10"}
+        low = surf_map.get(low, low)
     aliases: dict[str, str] = {
         "t2m": "t",
         "r2m": "r",
