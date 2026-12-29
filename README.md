@@ -70,11 +70,6 @@ jg.plot_timeseries(
 )
 ```
 
-## テスト
-
-```bash
-pytest -v
-```
 
 ## 引用・クレジット（Citation）
 
