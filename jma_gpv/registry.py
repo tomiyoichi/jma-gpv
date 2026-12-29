@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """気象庁 GPV ファイル名・バイナリ種別判読およびローカルパラメータ辞書。"""
 
 from __future__ import annotations

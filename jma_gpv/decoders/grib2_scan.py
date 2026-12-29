@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """純Python GRIB1/GRIB2 高速バイナリスキャナおよびサブセット抽出器。
 
 memoryview を用いて第7節（データ本体）のコピーを避け、200MB超の大容量GRIB2でも

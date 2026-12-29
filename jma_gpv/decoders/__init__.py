@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """jma_gpv 低水準バイナリデコーダ群（GRIB2スキャン・RLE・BUFR4）。"""
 
 from .bufr4 import decode_jma_ryuiki_bufr4, inspect_bufr4_file

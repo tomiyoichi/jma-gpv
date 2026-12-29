@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """気象庁 GPV 地図重畳・時系列・アンサンブル可視化モジュール。"""
 
 from __future__ import annotations

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """jma_gpv 固有の例外階層。"""
 
 from __future__ import annotations

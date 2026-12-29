@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """jma_gpv 共通データモデル・型定義・プリセット定数。"""
 
 from __future__ import annotations

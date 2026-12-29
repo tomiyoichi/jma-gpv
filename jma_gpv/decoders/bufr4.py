@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """気象庁 FM94 BUFR 第4版（流域雨量指数等・配信資料に関する仕様 No.10501）デコーダ。"""
 
 from __future__ import annotations

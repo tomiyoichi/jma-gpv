@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """気象庁 GPV 汎用処理ライブラリ (jma_gpv)。"""
 
 from .exceptions import (

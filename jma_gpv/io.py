@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """気象庁 GPV 統一読込・メタデータ検査・DataFrame 変換モジュール。"""
 
 from __future__ import annotations

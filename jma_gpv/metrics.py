@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """気象物理量の派生計算・単位換算・アンサンブル統計モジュール。"""
 
 from __future__ import annotations

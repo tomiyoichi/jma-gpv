@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """セッション管理・Windows非ASCIIパス回避・ネストアーカイブ展開。"""
 
 from __future__ import annotations

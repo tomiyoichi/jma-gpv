@@ -1,3 +1,6 @@
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
+
 """気象庁 GPV 空間抽出・地点抽出・領域統計・JIS 地域メッシュ変換モジュール。"""
 
 from __future__ import annotations

@@ -1,8 +1,7 @@
-"""気象庁独自 GRIB2 ランレングス圧縮（テンプレート 5.200 / 7.200）デコーダ。
+# Copyright (c) 2026 TOMI Yoichi
+# SPDX-License-Identifier: MIT
 
-引用元: bonus_codes/ch05_gis_recipes.py (decode_jma_rle_codes, map_levels_to_physical_values)
-        manuscripts/ch05_GIS変換と空間集計処理.md (5.2節)
-"""
+"""気象庁独自 GRIB2 ランレングス圧縮（テンプレート 5.200 / 7.200）デコーダ。"""
 
 from __future__ import annotations
 
