@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+# xarray の将来バージョンにおける結合挙動変更に伴う FutureWarning を抑制しつつ新デフォルトを有効化
 try:
     xr.set_options(use_new_combine_kwarg_defaults=True)
 except (ValueError, KeyError):
@@ -32,7 +33,24 @@ from .types import BBOX_PRESETS, BBox, JmaFileInfo, ParamSpec
 
 
 def standardize_grid_coords(ds: xr.Dataset, *, wrap_lon_180: bool = False) -> xr.Dataset:
-    """Dataset の空間・気圧面座標を (lat, lon, level) に統一し、緯度昇順・気圧面降順に正規化する。"""
+    """Dataset の空間・気圧面座標を (lat, lon, level) に統一し、昇順・降順を正規化する。
+
+    Args:
+        ds (xr.Dataset): 座標名を正規化する対象の xarray.Dataset。
+        wrap_lon_180 (bool): True の場合、0〜360 度表記の経度を -180〜180 度範囲へ折り返す。
+            デフォルトは False。
+
+    Returns:
+        ds (xr.Dataset): 座標名および並び順が統一された xarray.Dataset。
+
+    Note:
+        - `latitude`→`lat`、`longitude`→`lon`、`pressure_level`/`isobaricInhPa`→`level`
+          へリネームする（すでに変換先座標が存在する場合は上書きしない）。
+        - 緯度 (`lat`) と経度 (`lon`) は昇順、気圧面 (`level`) は地表側（大きい hPa）から
+          上空側（小さい hPa）への降順に並べ替える。
+        - `wrap_lon_180=True` で折り返した際に重複経度（例: -180 と 180 の境界）が
+          生じた場合は先頭を残して重複を除去する。
+    """
     rename_candidates = {
         "latitude": "lat",
         "longitude": "lon",
@@ -45,6 +63,7 @@ def standardize_grid_coords(ds: xr.Dataset, *, wrap_lon_180: bool = False) -> xr
 
     if "lon" in ds.dims and ds.sizes["lon"] > 1:
         if wrap_lon_180 and float(ds["lon"].max()) > 180.0:
+            # 0..360 度系の経度を -180..180 度系へ折り返して昇順ソート
             ds = ds.assign_coords(lon=(((ds["lon"] + 180.0) % 360.0) - 180.0))
             ds = ds.sortby("lon")
             lon_idx = ds.indexes["lon"]
@@ -65,6 +84,18 @@ def standardize_grid_coords(ds: xr.Dataset, *, wrap_lon_180: bool = False) -> xr
 
 
 def _resolve_bbox(bbox: BBox | str) -> BBox:
+    """領域プリセット名または BBox タプルを数値タプル (lon_min, lon_max, lat_min, lat_max) へ解決する。
+
+    Args:
+        bbox (BBox | str): `(lon_min, lon_max, lat_min, lat_max)` 形式のタプル、
+            または `BBOX_PRESETS` に登録された領域名（大小文字不問）。
+
+    Returns:
+        resolved (BBox): `(lon_min, lon_max, lat_min, lat_max)` の 4 要素タプル。
+
+    Note:
+        - 未定義のプリセット文字列が渡された場合は `JmaSpatialError` を送出する。
+    """
     if isinstance(bbox, str):
         key = bbox.upper()
         if key not in BBOX_PRESETS:
@@ -74,10 +105,27 @@ def _resolve_bbox(bbox: BBox | str) -> BBox:
 
 
 def _slice_dataset_bbox(ds: xr.Dataset, bbox: BBox | str) -> xr.Dataset:
+    """Dataset を指定された緯度・経度矩形領域（BBox）で切り出す。
+
+    Args:
+        ds (xr.Dataset): 切り出し対象の xarray.Dataset。
+        bbox (BBox | str): 切り出し範囲の `(lon_min, lon_max, lat_min, lat_max)` タプル
+            または領域プリセット名。
+
+    Returns:
+        sub (xr.Dataset): 指定矩形内の格子点のみを含む xarray.Dataset。
+
+    Note:
+        - `lat` または `lon` 座標を持たない Dataset（点群テーブル等）はそのまま返す。
+        - Dataset の経度が 0〜360 度表記で BBox に負の経度が指定された場合は、
+          360 度系へ自動変換してからスライスする。
+        - 切り出し結果の格子点数が 0 になる場合は `JmaSpatialError` を送出する。
+    """
     lon_min, lon_max, lat_min, lat_max = _resolve_bbox(bbox)
     if "lat" not in ds.coords or "lon" not in ds.coords:
         return ds
     lons = ds["lon"].values
+    # 0..360 度表記の全球格子に対し負の西経が指定された場合は 0..360 へ換算
     if float(np.nanmax(lons)) > 180.0 and lon_min < 0:
         lon_min = lon_min % 360.0
     if float(np.nanmax(lons)) > 180.0 and lon_max < 0:
@@ -93,7 +141,23 @@ def _enrich_dataset_attrs(
     info: JmaFileInfo,
     df_scan: pd.DataFrame | None = None,
 ) -> xr.Dataset:
-    """Dataset および各変数に気象庁ローカル変数名・単位・種別メタデータを補完する。"""
+    """Dataset および各変数に気象庁ローカル変数名・単位・推奨カラーマップ等のメタデータを補完する。
+
+    Args:
+        ds (xr.Dataset): メタデータを付与・補完する対象の xarray.Dataset。
+        info (JmaFileInfo): `identify_file()` が推定したプロダクト識別情報。
+        df_scan (pd.DataFrame | None): `scan_grib_file()` の走査結果。cfgrib 属性に
+            パラメータ番号が欠落している場合のフォールバック参照に使用する。
+
+    Returns:
+        ds (xr.Dataset): 属性補完および標準短縮名へのリネームが反映された xarray.Dataset。
+
+    Note:
+        - 各 DataArray の `attrs` に `jma_name_ja`, `recommended_cmap`, `is_sparse_coastal`
+          を追加し、離散カテゴリ変数には `jma_categories` も格納する。
+        - `inspect_file()` が返す標準変数名（`t2m`, `r2m`, `u10`, `v10`, `dswrf`, `tide_pred` 等）と
+          Dataset のデータ変数名を一致させるため、衝突がない場合に限り変数名をリネームする。
+    """
     ds.attrs.setdefault("jma_product_code", info.product_code)
     ds.attrs.setdefault("jma_product_name_ja", info.product_name_ja)
     ds.attrs.setdefault("jma_format", info.format)
@@ -111,6 +175,7 @@ def _enrich_dataset_attrs(
             str(da.attrs.get("GRIB_parameterCategory", "")).lstrip("-").isdigit()
             and str(da.attrs.get("GRIB_parameterNumber", "")).lstrip("-").isdigit()
         )
+        # 地上固定高度（2m 気温・10m 風など）の面種別コード 103 を推定
         inferred_surf_type = (
             103
             if (str(da.attrs.get("GRIB_typeOfLevel", "")) == "heightAboveGround" or vname in ("t2m", "r2m", "u10", "v10"))
@@ -168,6 +233,21 @@ def _enrich_dataset_attrs(
 
 
 def _open_cfgrib_datasets(path: Path, *, wrap_lon_180: bool = False) -> list[xr.Dataset]:
+    """cfgrib を用いて標準 GRIB ファイルから全多次元データセットをメモリ上へ読み込む。
+
+    Args:
+        path (Path): 読み込み対象の GRIB ファイルパス（ASCII パス推奨）。
+        wrap_lon_180 (bool): 経度を -180〜180 度範囲へ折り返すかどうか。デフォルトは False。
+
+    Returns:
+        loaded (list[xr.Dataset]): メモリへロードし座標正規化を適用した Dataset のリスト。
+
+    Note:
+        - `cfgrib` / `eccodes` が未導入の場合は `JmaDependencyError` を送出する。
+        - 一時ファイル削除時のファイルロック競合（特に Windows）を防ぐため、
+          `ds.load()` で全配列をメモリ展開した直後に元ファイルハンドルを `ds.close()` で閉じる。
+        - `.idx` インデックスファイルをディスクに生成しないよう `indexpath=""` を指定する。
+    """
     try:
         import cfgrib
     except ImportError as exc:
@@ -187,7 +267,20 @@ def _open_cfgrib_datasets(path: Path, *, wrap_lon_180: bool = False) -> list[xr.
 
 
 def _summarize_grib_inspection(df_raw: pd.DataFrame) -> pd.DataFrame:
-    """全メッセージ一覧から load_dataset() の引数にそのまま渡せる要約表を生成する。"""
+    """全メッセージ走査結果から load_dataset() の引数にそのまま渡せる変数単位の要約表を生成する。
+
+    Args:
+        df_raw (pd.DataFrame): `inspect_file()` 内で生成された全メッセージ単位の詳細 DataFrame。
+
+    Returns:
+        df_summary (pd.DataFrame): 変数ごとに集約された要約 DataFrame（列: `file_index`,
+            `file_name`, `variable`, `name_ja`, `units`, `param_key`, `levels_hpa`,
+            `steps`, `members`, `n_fields`, `lat_range`, `lon_range`）。
+
+    Note:
+        - `levels_hpa` は降順（大きい hPa から小さい hPa）、`steps`・`members` は昇順に整理する。
+        - 負値のダミー値（未設定を示す -1 等）は `steps`・`members` から除外する。
+    """
     rows: list[dict[str, Any]] = []
     group_cols = ["file_index", "file_name", "variable", "name_ja", "units", "param_key"]
     for (fidx, fname, var, name_ja, units, pkey), g in df_raw.groupby(group_cols, sort=False, dropna=False):
@@ -226,11 +319,20 @@ def inspect_file(
     """全データをデコードせずにファイル／アーカイブ内の格納要素メタデータを一覧化する。
 
     Args:
-        path: 検査対象のファイルまたはアーカイブパス。
-        summary: True（デフォルト）のとき、``load_dataset()`` の各引数
-            （``file_index``, ``variables``, ``param_keys``, ``levels``, ``steps``, ``members``）
+        path (str | Path): 検査対象のファイルまたはアーカイブ（`.tar`, `.zip`, `.gz`, `.bin` 等）のパス。
+        summary (bool): True（デフォルト）のとき、`load_dataset()` の各引数
+            （`file_index`, `variables`, `param_keys`, `levels`, `steps`, `members`）
             にそのまま渡せる変数単位の要約表を返す。False のときは全メッセージ詳細行を返す。
-        max_messages: 1 ファイルあたりの最大走査メッセージ数（None で全件）。
+        max_messages (int | None): 1 ファイルあたりの最大走査メッセージ数。None で全件走査する。
+
+    Returns:
+        df (pd.DataFrame): 格納要素のメタデータ一覧 DataFrame。
+
+    Note:
+        - GRIB1/GRIB2 はバイナリヘッダのみを軽量スキャンするため、大容量ファイルでも高速に動作する。
+        - BUFR4 の場合は `inspect_bufr4_file()`、Shapefile の場合は `geopandas` で先頭 5 行の
+          CRS・属性列・ジオメトリ種別を返す（Shapefile 検査には `geopandas` が必要）。
+        - 対応する気象データが含まれない場合は `JmaFormatError` を送出する。
     """
     info = identify_file(path, inspect_archive=True)
 
@@ -264,6 +366,7 @@ def inspect_file(
                 df["name_ja"] = [s.name_ja for s in specs]
                 df["units"] = [s.units for s in specs]
                 df["param_key"] = list(zip(df["discipline"].astype(int), df["param_cat"].astype(int), df["param_num"].astype(int)))
+                # 気圧面（面種別 100）のサーフェス値は Pa 単位なので 100 で割って hPa へ変換
                 df["level_hpa"] = np.where(df["surf_type"] == 100, df["surf_val"] / 100.0, np.nan)
                 parts.append(df)
             if not parts:
@@ -302,7 +405,19 @@ def inspect_file(
 
 
 def _find_concat_dim(group: list[xr.Dataset]) -> str | None:
-    """同一変数群が複数ハイパーキューブに分断された際の結合軸を推定する。"""
+    """同一変数群が複数の多次元データセットに分断された際の結合軸を推定する。
+
+    Args:
+        group (list[xr.Dataset]): 同一データ変数セットを持つ複数 Dataset のリスト。
+
+    Returns:
+        dim_name (str | None): 結合軸として採用できる座標・次元名（`step`, `time`,
+            `valid_time`, `level`, `number` の優先順）。該当しない場合は None。
+
+    Note:
+        - 候補軸が全 Dataset に座標または次元として存在し、かついずれかで次元化されているか、
+          スカラー座標値が Dataset 間で異なる場合に結合軸と判定する。
+    """
     for cand in ("step", "time", "valid_time", "level", "number"):
         if not all(cand in d.coords or cand in d.dims for d in group):
             continue
@@ -318,10 +433,25 @@ def _find_concat_dim(group: list[xr.Dataset]) -> str | None:
 
 
 def _combine_cfgrib_datasets(ds_list: list[xr.Dataset]) -> xr.Dataset:
-    """cfgrib.open_datasets() が返した複数ハイパーキューブを、時刻・step 軸を落とさずに統合する。"""
+    """cfgrib.open_datasets() が返した複数の多次元データセットを、時刻・step 軸を保ったまま統合する。
+
+    Args:
+        ds_list (list[xr.Dataset]): `cfgrib.open_datasets()` から得られた 1 つ以上の Dataset。
+
+    Returns:
+        combined (xr.Dataset): 統合された単一の xarray.Dataset。
+
+    Note:
+        - 同一変数セットを持つグループは `_find_concat_dim()` で推定した軸に沿って
+          `xr.concat(..., coords="different", compat="equals", join="outer", combine_attrs="override")`
+          で連結し、時刻・step・気圧面・アンサンブル次元を保持する。
+        - 異なる変数グループ間の統合は `xr.merge(..., compat="override", join="outer")` を試み、
+          座標競合で失敗した場合はアンサンブル・時間次元・要素数が最も豊富な Dataset を返す。
+    """
     if len(ds_list) == 1:
         return ds_list[0]
 
+    # 同一データ変数集合を持つ多次元データセット同士をグルーピング
     grouped: dict[tuple[str, ...], list[xr.Dataset]] = {}
     for d in ds_list:
         key = tuple(sorted(str(v) for v in d.data_vars))
@@ -335,6 +465,7 @@ def _combine_cfgrib_datasets(ds_list: list[xr.Dataset]) -> xr.Dataset:
         concat_dim = _find_concat_dim(group)
         if concat_dim is not None:
             try:
+                # スカラー座標のままになっている Dataset は結合軸を 1 次元拡張してから連結
                 expanded = [
                     d if concat_dim in d.dims else d.expand_dims(concat_dim)
                     for d in group
@@ -367,6 +498,7 @@ def _combine_cfgrib_datasets(ds_list: list[xr.Dataset]) -> xr.Dataset:
     try:
         return xr.merge(combined_groups, compat="override", join="outer")
     except Exception:
+        # マージ不能時はアンサンブル次元・時間次元・データ規模を優先して代表データセットを選択
         return max(
             combined_groups,
             key=lambda d: (
@@ -383,9 +515,20 @@ def _should_use_rle_decoder(
 ) -> bool:
     """テンプレート 5.200/7.200 ランレングスデコーダを使うべきか判定する。
 
-    標準 GRIB2 (drt_num != 200) と RLE (drt_num == 200) が混在するファイル
+    標準 GRIB2 (`drt_num != 200`) と RLE (`drt_num == 200`) が混在するファイル
     （例: MSM ガイダンス）では、指定された変数群がすべて RLE の場合のみ RLE
     デコーダを使い、標準 GRIB2 変数または変数未指定時は cfgrib 側へ流す。
+
+    Args:
+        df_scan (pd.DataFrame): `scan_grib_file()` の走査結果。
+        resolved_keys (Sequence[tuple[int, int, int]] | None): 指定された変数に対応する
+            `(discipline, param_cat, param_num)` タプルの列。未指定時は None。
+
+    Returns:
+        use_rle (bool): RLE デコーダを使用すべき場合は True、cfgrib を使用すべき場合は False。
+
+    Note:
+        - `df_scan` が空、または `drt_num` 列が存在しない場合（GRIB1 等）は常に False を返す。
     """
     if df_scan.empty or "drt_num" not in df_scan.columns:
         return False
@@ -416,7 +559,37 @@ def load_dataset(
     file_index: int | None = None,
     missing_level: int | None = 0,
 ) -> xr.Dataset:
-    """気象庁データ（GRIB2標準 / RLE / GRIB1 / BUFR4 / アーカイブ）を統一座標の xarray.Dataset として読み込む。"""
+    """気象庁データ（GRIB2標準 / RLE / GRIB1 / BUFR4 / アーカイブ）を統一座標の xarray.Dataset として読み込む。
+
+    Args:
+        path (str | Path): 読み込むファイルまたはアーカイブ（`.tar`, `.zip`, `.gz`, `.bin` 等）のパス。
+        variables (Sequence[str] | None): 抽出する標準変数名のリスト（例: `["t2m", "u10"]`）。
+            `inspect_file()` の `variable` 列の値をそのまま指定できる。
+        param_keys (Sequence[tuple[int, int, int]] | None): 抽出する GRIB2 パラメータキー
+            `(discipline, param_cat, param_num)` のリスト。指定時は `variables` より優先される。
+        levels (Sequence[float] | None): 抽出する気圧面（hPa 単位、例: `[850, 500]`）。
+        steps (Sequence[int] | None): 抽出する予報時間ステップ（GRIB2 の forecast_time 値）。
+        members (Sequence[int] | None): 抽出するアンサンブルメンバー番号のリスト。
+        bbox (BBox | str | None): 切り出す緯度・経度範囲 `(lon_min, lon_max, lat_min, lat_max)`
+            または領域プリセット名（例: `"KANTO"`, `"JAPAN"`）。
+        wrap_lon_180 (bool): True のとき、0〜360 度表記の経度を -180〜180 度範囲へ折り返す。
+        memory_guard_mb (float): このサイズ（MB）を超える GRIB2 ファイルを `variables` / `param_keys`
+            未指定で開く場合、メモリ枯渇を防ぐため最頻出 1 要素のみを自動抽出する閾値。デフォルトは 80.0。
+        field_index (int | None): RLE GRIB2 で単一フィールドのみデコードしたい場合の 0 始まりインデックス
+            （タイル型 RLE で `bbox` 併用時は時刻ステップインデックスとして扱う）。
+        file_index (int | None): アーカイブ内に複数 GRIB ファイルがある場合に明示選択する 0 始まりインデックス。
+        missing_level (int | None): RLE GRIB2 デコード時に NaN として扱う欠測レベル値。デフォルトは 0。
+
+    Returns:
+        ds (xr.Dataset): 座標名 `(lat, lon, level)` と気象庁メタデータが正規化された xarray.Dataset。
+
+    Note:
+        - 標準 GRIB2 の読み込みには `cfgrib` / `eccodes` が必要（RLE GRIB2 および BUFR4 は外部ライブラリ不要の内蔵デコーダで動作）。
+        - 64 フィールド以上を含むマルチフィールド GRIB2 は、ecCodes のシーク遅延を回避するため
+          自動的に単一メッセージ列へ事前分割してから読み込む。
+        - 条件に一致する変数・フィールドがない場合は `JmaVariableNotFoundError`、
+          読み込み可能な形式が見つからない場合は `JmaFormatError` を送出する。
+    """
     info = identify_file(path, inspect_archive=True)
 
     with JmaSession() as sess:
@@ -425,6 +598,7 @@ def load_dataset(
         bufrs = filter_bufr_files(files)
 
         if gribs:
+            # param_keys 未指定時は variables から GRIB2 パラメータキー候補を引く
             resolved_keys: list[tuple[int, int, int]] | None = list(param_keys) if param_keys else None
             if resolved_keys is None and variables:
                 k_acc: list[tuple[int, int, int]] = []
@@ -433,6 +607,7 @@ def load_dataset(
                 if k_acc:
                     resolved_keys = k_acc
 
+            # アーカイブ内に複数 GRIB がある場合の読み込み対象ファイルを決定
             if file_index is not None:
                 if file_index < 0 or file_index >= len(gribs):
                     raise JmaVariableNotFoundError(
@@ -460,6 +635,7 @@ def load_dataset(
                     if fallback_hit is None:
                         fallback_hit = (cand, cand_scan)
                     if want_pa is not None:
+                        # levels 指定時は気圧面（surf_type=100）も一致するファイルを優先
                         sub = cand_scan.loc[key_mask]
                         has_lv = any(
                             int(st) == 100 and pd.notna(sv) and any(abs(float(sv) - p) <= 1.0 for p in want_pa)
@@ -603,7 +779,7 @@ def load_dataset(
             if not ds_list:
                 raise JmaFormatError(f"cfgrib でデータセットを開けませんでした: {target.name}")
 
-            # 複数ハイパーキューブがある場合は同一変数の分断 step/time 軸を結合してから統合
+            # 複数の多次元データセットに分かれている場合は同一変数の分断 step/time 軸を結合してから統合
             ds_out = _combine_cfgrib_datasets(ds_list)
 
             df_scan_attrs = scan_grib_file(open_target) if need_subset else df_scan
@@ -633,7 +809,29 @@ def to_dataframe(
     bbox: BBox | str | None = None,
     **load_kwargs: Any,
 ) -> pd.DataFrame:
-    """xarray オブジェクトまたは気象庁ファイル（GRIB2 / BUFR4 / Shapefile / ZIP）を標準スキーマの DataFrame に変換する。"""
+    """xarray オブジェクトまたは気象庁ファイル（GRIB2 / BUFR4 / Shapefile / ZIP）を標準スキーマの DataFrame に変換する。
+
+    Args:
+        source (xr.Dataset | xr.DataArray | str | Path): 変換元の Dataset / DataArray、
+            またはファイル／アーカイブパス。
+        drop_na (bool): True（デフォルト）のとき、全データ変数が NaN の行を除外する。
+        include_valid_time (bool): True（デフォルト）かつ `valid_time` 列が存在する場合、
+            `tz` へタイムゾーン変換する。
+        tz (str | None): `valid_time` 列の変換先タイムゾーン名（例: `"Asia/Tokyo"`）。
+            None の場合はタイムゾーン変換を行わない。
+        bbox (BBox | str | None): 抽出する緯度・経度範囲またはプリセット名。
+        **load_kwargs (Any): `source` にファイルパスを渡した際に `load_dataset()` へ転送する追加引数。
+
+    Returns:
+        df (pd.DataFrame): 主要列（`valid_time`, `step_hours`, `lat`, `lon`, `level`, `number`）を
+            先頭に配置した DataFrame。
+
+    Note:
+        - BUFR4 や Shapefile を直接渡した場合は専用デコーダ／`geopandas` で読み込み、
+          Shapefile は CRS を EPSG:4326（WGS84）へ統一する（`geopandas` 未導入時は `JmaDependencyError`）。
+        - 0 次元（スカラー）Dataset を渡された場合も例外にならず 1 行の DataFrame へ変換する。
+        - `step` 列が存在する場合は時間単位の `step_hours` 列を自動付与する。
+    """
     if isinstance(source, (str, Path)):
         info = identify_file(source, inspect_archive=True)
         with JmaSession() as sess:
@@ -665,6 +863,7 @@ def to_dataframe(
     else:
         ds = _slice_dataset_bbox(source, bbox) if bbox is not None else source
 
+    # 0 次元（スカラー）Dataset は to_dataframe() が失敗するため仮次元を 1 つ追加して展開
     if not ds.dims:
         df = ds.expand_dims("__jma_scalar_idx__").to_dataframe().reset_index(drop=True)
     else:
@@ -700,7 +899,24 @@ def open_mf_dataset(
     concat_dim: str = "file_idx",
     **load_kwargs: Any,
 ) -> xr.Dataset:
-    """複数ファイルまたはディレクトリ配下の気象庁データを一括読み込みし、1つの xarray.Dataset に結合する。"""
+    """複数ファイルまたはディレクトリ配下の気象庁データを一括読み込みし、1 つの xarray.Dataset に結合する。
+
+    Args:
+        paths (str | Path | Sequence[str | Path]): ファイルパスの列、単一ファイルパス、
+            または対象ファイル群を含むディレクトリパス。
+        pattern (str): `paths` にディレクトリを指定した場合の glob パターン。デフォルトは `"*"`。
+        concat_dim (str): 複数 Dataset を連結する次元名（例: `"time"`, `"step"`, `"file_idx"`）。
+            デフォルトは `"file_idx"`。
+        **load_kwargs (Any): 各ファイルの読み込み時に `load_dataset()` へ転送するキーワード引数。
+
+    Returns:
+        combined (xr.Dataset): 全対象ファイルを `concat_dim` 軸で結合した xarray.Dataset。
+
+    Note:
+        - ディレクトリ指定時はファイル名昇順で走査する。
+        - 結合対象ファイルが 1 件も見つからない場合は `JmaFormatError` を送出する。
+        - `concat_dim` がすでに既存次元かつ座標として存在する場合は、結合後に座標値で昇順ソートする。
+    """
     if isinstance(paths, (str, Path)):
         p = Path(paths)
         if p.is_dir():
@@ -717,10 +933,9 @@ def open_mf_dataset(
     if len(datasets) == 1:
         return datasets[0]
 
-    # 既存の時間次元（time / step / valid_time）で自動結合できる場合は優先
+    # 既存の時間次元（time / step / valid_time）で自動結合できる場合は優先し、結合後に昇順ソート
     if concat_dim in datasets[0].dims:
         combined = xr.concat(datasets, dim=concat_dim)
         return combined.sortby(concat_dim) if concat_dim in combined.coords else combined
 
     return xr.concat(datasets, dim=concat_dim)
-

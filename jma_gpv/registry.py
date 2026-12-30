@@ -203,7 +203,21 @@ def register_local_param(
     *,
     product_code: str | None = None,
 ) -> None:
-    """気象庁ローカルパラメータ辞書にカスタム定義を追加または上書きする。"""
+    """気象庁ローカルパラメータ辞書にカスタム定義を追加または上書きする。
+
+    Args:
+        key (tuple[int, int, int]): GRIB2 パラメータ識別子 ``(discipline, param_cat, param_num)``。
+        spec (ParamSpec): 登録するパラメータ仕様（短縮変数名・日本語名・単位・推奨カラーマップ等）。
+        product_code (str | None): 特定のプロダクト（例: ``"TAKASHIO"``）に限定して上書きする場合の
+            プロダクトコード。``None`` の場合は共通辞書 ``_BASE_PARAM_MAP`` に登録する（既定: ``None``）。
+
+    Returns:
+        None: 戻り値なし。
+
+    Note:
+        - モジュールグローバル辞書を直接更新するため、同一 Python プロセス内の後続読み込みすべてに影響する。
+        - ``product_code`` は内部で大文字正規化される。
+    """
     if product_code:
         _PRODUCT_PARAM_OVERRIDES[(product_code.upper(), *key)] = spec
     else:
@@ -221,7 +235,25 @@ def resolve_param(
     eccodes_short_name: str | None = None,
     eccodes_units: str | None = None,
 ) -> ParamSpec:
-    """(discipline, param_cat, param_num) と面種別から変数名・日本語名・単位・推奨カラーマップを解決する。"""
+    """GRIB2 のパラメータ番号と面種別から変数名・日本語名・単位・推奨カラーマップを解決する。
+
+    Args:
+        discipline (int): GRIB2 第0節の分野コード (discipline)。
+        param_cat (int): GRIB2 第4節のパラメータカテゴリー (parameterCategory)。
+        param_num (int): GRIB2 第4節のパラメータ番号 (parameterNumber)。
+        product_code (str | None): プロダクトコード。プロダクト固有の上書き辞書を最優先参照する（既定: ``None``）。
+        surf_type (int | None): 第1固定面種別コード（例: 103=地上高度面、既定: ``None``）。
+        surf_val (float | None): 第1固定面値（将来の詳細解決向け予約引数、既定: ``None``）。
+        eccodes_short_name (str | None): 辞書未登録時にフォールバック採用する ecCodes 側の shortName（既定: ``None``）。
+        eccodes_units (str | None): 辞書未登録時にフォールバック採用する ecCodes 側の単位文字列（既定: ``None``）。
+
+    Returns:
+        ParamSpec: 解決されたパラメータ仕様。
+
+    Note:
+        - 解決の優先順位は「プロダクト固有辞書 > 地上高度面などの面種別上書き辞書 > 基本辞書 > ecCodes フォールバック > ``p_{d}_{c}_{n}``」。
+        - ``surf_val`` は現在の実装では分岐に未使用だが、API 互換性のため受け取る。
+    """
     if product_code:
         ov = _PRODUCT_PARAM_OVERRIDES.get((product_code.upper(), discipline, param_cat, param_num))
         if ov is not None:
@@ -247,13 +279,28 @@ def resolve_param_by_short_name(
     surf_type: int | None = None,
     eccodes_units: str | None = None,
 ) -> ParamSpec | None:
-    """ecCodes/cfgrib が解決済みの shortName（'t', 't2m', 'gh', 'prmsl' 等）から ParamSpec を引く。"""
+    """ecCodes/cfgrib が解決済みの shortName から対応する ``ParamSpec`` を検索する。
+
+    Args:
+        short_name (str): 変数短縮名（例: ``"t"``, ``"t2m"``, ``"gh"``, ``"prmsl"``）。
+        surf_type (int | None): 固定面種別コード。``103``（地上高度面）の場合、``t/r/u/v`` を
+            ``t2m/r2m/u10/v10`` に読み替える（既定: ``None``）。
+        eccodes_units (str | None): 地上変数 (``t2m/r2m/u10/v10``) 生成時に優先採用する単位（既定: ``None``）。
+
+    Returns:
+        ParamSpec | None: 一致したパラメータ仕様。該当なしまたは ``"unknown"`` の場合は ``None``。
+
+    Note:
+        - ``msl`` / ``pmsl`` → ``prmsl``、``z`` → ``gh`` などの代表的な別名 (alias) 変換を内包している。
+        - ``_PRODUCT_PARAM_OVERRIDES`` のみで登録されたプロダクト固有変数は本関数の検索対象外。
+    """
     if not short_name or short_name == "unknown":
         return None
     low = short_name.lower()
     if surf_type == 103:
         surf_map = {"t": "t2m", "r": "r2m", "u": "u10", "v": "v10"}
         low = surf_map.get(low, low)
+    # ecCodes / cfgrib で出力され得る別名を基本辞書の代表 short_name へ寄せる
     aliases: dict[str, str] = {
         "t2m": "t",
         "r2m": "r",
@@ -281,7 +328,19 @@ def resolve_param_by_short_name(
 
 
 def lookup_param_keys_by_name(var_name: str) -> list[tuple[int, int, int]]:
-    """短縮変数名（'t2m', 'tp', 'prmsl', 'tide_pred', 'p_0_6_4' 等）に対応する GRIB2 (disc, cat, num) 候補を返す。"""
+    """短縮変数名から対応する GRIB2 パラメータキー ``(discipline, param_cat, param_num)`` の候補一覧を返す。
+
+    Args:
+        var_name (str): 変数名（例: ``"t2m"``, ``"tp"``, ``"prmsl"``, ``"tide_pred"``, ``"p_0_6_4"``）。
+
+    Returns:
+        keys (list[tuple[int, int, int]]): 一致する ``(discipline, param_cat, param_num)`` のリスト。
+            該当なしの場合は空リスト。
+
+    Note:
+        - ``p_{d}_{c}_{n}`` 形式のフォールバック変数名が渡された場合は、辞書を参照せず直接 3 整数タプルを返す。
+        - 大容量 GRIB2 のサブセット抽出時に、変数名から第0・第4節のバイナリフィルタ条件を作る用途で用いられる。
+    """
     m = _FALLBACK_PARAM_RE.match(var_name.strip())
     if m:
         return [(int(m.group(1)), int(m.group(2)), int(m.group(3)))]
@@ -307,7 +366,22 @@ def lookup_param_keys_by_name(var_name: str) -> list[tuple[int, int, int]]:
 
 
 def _detect_binary_format(path: Path) -> FormatType:
-    """先頭バイナリから実フォーマット（grib2_std / grib2_rle / grib1 / bufr4 / shapefile）を判定する。"""
+    """ファイル拡張子と先頭 64 KiB のバイナリから実データフォーマットを判定する。
+
+    Args:
+        path (Path): 判定対象のファイルパス。
+
+    Returns:
+        FormatType: ``"grib2_std"`` / ``"grib2_rle"`` / ``"grib1"`` / ``"bufr4"`` /
+            ``"shapefile"`` / ``"archive"`` / ``"unknown"`` のいずれか。
+
+    Note:
+        - GRIB2 の場合は先頭メッセージの第5節を走査し、データ表現テンプレート番号 ``drt == 200`` なら
+          気象庁ランレングス圧縮 (``"grib2_rle"``) と判定する。
+        - 先頭 64 KiB 以内に ``GRIB`` / ``BUFR`` マジックバイトや第5節が収まらない異常ファイルでは
+          正確に判定できない場合がある。
+        - ファイル読込に失敗 (``OSError``) した場合は ``"unknown"`` を返す。
+    """
     if path.suffix.lower() == ".shp":
         return "shapefile"
     if is_archive_path(path):
@@ -345,7 +419,20 @@ def _detect_binary_format(path: Path) -> FormatType:
 
 
 def parse_jma_filename(name: str) -> dict[str, Any]:
-    """気象庁配信ファイル名またはサンプルファイル名からメタトークンを抽出する。"""
+    """気象庁配信ファイル名（``Z__C_RJTD_...``）またはサンプルファイル名からメタトークンを抽出する。
+
+    Args:
+        name (str): ファイル名（ディレクトリを含まないベース名推奨）。
+
+    Returns:
+        tokens (dict[str, Any]): 抽出できたメタ情報の辞書。代表的なキーは
+            ``product_code``, ``basetime_utc``, ``area``, ``grid_spec``, ``level_type``,
+            ``forecast_range``, ``source_rule`` など。
+
+    Note:
+        - 標準配信命名規則に一致しない場合は ``_SAMPLE_KEYWORD_RULES`` の部分一致でフォールバック推定する。
+        - どの規則にも一致しない場合は空辞書 ``{}`` を返す。
+    """
     tokens: dict[str, Any] = {}
     m = _JMA_HEADER_RE.match(name)
     if m:
@@ -358,6 +445,7 @@ def parse_jma_filename(name: str) -> dict[str, Any]:
         rest_parts = m.group("rest").split("_")
         tokens["raw_prod"] = prod_raw
         tokens["source_rule"] = "jma_header_name"
+        # アンダースコア区切りの各トークンから領域(R*)・格子(G*)・面(L*)・予報時間(FD/FH*)を分類
         for part in rest_parts:
             if re.match(r"^R[a-z]{2,}", part):
                 tokens["area"] = part
@@ -377,6 +465,7 @@ def parse_jma_filename(name: str) -> dict[str, Any]:
                     break
         return tokens
 
+    # 標準ヘッダを持たないサンプル ZIP / ファイル名向けのキーワード推定
     low = name.lower()
     for kw, code in _SAMPLE_KEYWORD_RULES:
         if kw in low:
@@ -395,7 +484,24 @@ def parse_jma_filename(name: str) -> dict[str, Any]:
 
 
 def identify_file(path: str | Path, *, inspect_archive: bool = True) -> JmaFileInfo:
-    """ファイル名と先頭バイナリから気象庁データ種別と実フォーマットを自動判読する。"""
+    """ファイル名と先頭バイナリから気象庁データ種別と実フォーマットを自動判読する。
+
+    Args:
+        path (str | Path): 判読対象のファイルパス（GRIB / BUFR / Shapefile / ZIP / TAR 等）。
+        inspect_archive (bool): 入力がアーカイブの場合に一時展開して内部の実データファイルから
+            フォーマットと詳細トークンを精密化するか（既定: ``True``）。
+
+    Returns:
+        JmaFileInfo: プロダクトコード・日本語名・実フォーマット・領域・基準時刻・アンサンブル有無等を
+            まとめたメタデータオブジェクト。
+
+    Note:
+        - ``path`` が存在しない場合でも例外は送出せず、ファイル名解析のみを行い ``format="unknown"`` で返す。
+        - ``inspect_archive=True`` の場合、内部で一時ディレクトリ展開（``JmaSession``）を行うため、
+          大容量アーカイブでは展開分の I/O コストが発生する。
+        - 親 ZIP 名から具体的な ``product_code``（例: ``TAKASHIOGUID``）が取得できている場合は、
+          内部ファイル名による上書きを避けつつ不足トークンのみ補完する。
+    """
     src = Path(path)
     tokens = parse_jma_filename(src.name)
     fmt: FormatType = _detect_binary_format(src) if src.exists() and src.is_file() else "unknown"

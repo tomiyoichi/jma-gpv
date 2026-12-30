@@ -18,7 +18,18 @@ from .grib2_scan import decode_grib2_signed_int8, decode_grib2_signed_int32
 
 
 def _forecast_time_to_timedelta(ftime: int | None, time_unit: int) -> np.timedelta64 | None:
-    """GRIB2 第4節の予報時間と単位コード (Code Table 4.4) を timedelta64[ns] に変換する。"""
+    """GRIB2 第4節の予報時間と単位コード (Code Table 4.4) を ``timedelta64[ns]`` に変換する。
+
+    Args:
+        ftime (int | None): 第4節の予報時間値。欠測時は ``None``。
+        time_unit (int): 時間単位コード（0=分, 1=時, 2=日, 10=3時間, 11=6時間, 12=12時間, 13=秒, 255=欠測）。
+
+    Returns:
+        np.timedelta64 | None: ナノ秒精度の ``timedelta64``。欠測やオーバーフロー時は ``None``。
+
+    Note:
+        - 上記以外の未定義コードはフォールバックとして時間 (``"h"``) 単位とみなす。
+    """
     if ftime is None or time_unit == 255:
         return None
     try:
@@ -42,7 +53,22 @@ def _forecast_time_to_timedelta(ftime: int | None, time_unit: int) -> np.timedel
 
 
 def _parse_grib2_datetime64(yr: int, mo: int, dy: int, hr: int, mn: int, sc: int) -> np.datetime64 | None:
-    """GRIB2 の年月日時分秒を datetime64[ns] (UTC naive) へ変換する。"""
+    """GRIB2 の年月日時分秒を ``datetime64[ns]`` (UTC naive) へ変換する。
+
+    Args:
+        yr (int): 西暦年 (1900〜2200)。
+        mo (int): 月 (1〜12)。
+        dy (int): 日 (1〜31)。
+        hr (int): 時 (0〜23)。
+        mn (int): 分 (0〜59)。
+        sc (int): 秒 (0〜59)。
+
+    Returns:
+        np.datetime64 | None: 変換された時刻。範囲外や不正日付（2月30日等）の場合は ``None``。
+
+    Note:
+        - タイムゾーン情報を持たない UTC 基準の naive ``datetime64[ns]`` を返す。
+    """
     if not (1900 <= yr <= 2200 and 1 <= mo <= 12 and 1 <= dy <= 31 and 0 <= hr <= 23 and 0 <= mn <= 59 and 0 <= sc <= 59):
         return None
     try:
@@ -57,7 +83,22 @@ def decode_jma_rle_codes(
     max_val_v: int,
     expected_size: int | None = None,
 ) -> np.ndarray:
-    """気象庁 GRIB2（テンプレート 5.200 / 7.200）の第7節符号列からレベル番号列を展開する。"""
+    """気象庁 GRIB2（テンプレート 5.200 / 7.200）の第7節符号列からレベル番号列を展開する。
+
+    Args:
+        data_codes (np.ndarray): 第7節からビット展開した符号列（整数配列）。
+        nbit (int): 1符号あたりのビット幅。
+        max_val_v (int): レベル値の最大値 ``MAXV``（``code <= max_val_v`` がレベル値、それ超がランレングス桁）。
+        expected_size (int | None): 期待される総格子数 ``ni * nj``。指定時は展開後要素数との一致を検証する（既定: ``None``）。
+
+    Returns:
+        np.ndarray: 展開済みの 1 次元レベル番号配列 (int32)。
+
+    Note:
+        - ランレングス基数 ``lngu = (2**nbit) - 1 - max_val_v <= 0``、レベル値より前のランレングス符号出現、
+          または ``expected_size`` との不一致を検出した場合は ``JmaDecodeError`` を送出する。
+        - 気象庁仕様に従い、連続するランレングス符号は下位桁から ``lngu`` 進数として加算復号される。
+    """
     lngu = (2**nbit) - 1 - max_val_v
     if lngu <= 0:
         raise JmaDecodeError(f"不正なランレングス基数です (nbit={nbit}, max_val_v={max_val_v}, lngu={lngu})。")
@@ -68,6 +109,11 @@ def decode_jma_rle_codes(
     factor = 1
 
     def flush() -> None:
+        """直前まで蓄積した ``current_level`` を ``run_length`` 個ぶん出力配列へ書き出す内部ヘルパー。
+
+        Returns:
+            None: 戻り値なし。
+        """
         nonlocal run_length
         if current_level is not None and run_length > 0:
             decoded.extend([current_level] * run_length)
@@ -77,11 +123,13 @@ def decode_jma_rle_codes(
     for raw_code in codes_iter:
         code = int(raw_code)
         if code <= max_val_v:
+            # 新しいレベル値の開始: 直前のランを確定して run_length=1 で初期化
             flush()
             current_level = code
             run_length = 1
             factor = 1
         else:
+            # ランレングス桁: (code - (max_val_v + 1)) * lngu^k を加算
             if current_level is None:
                 raise JmaDecodeError("レベル値の前にランレングス符号が出現しました。")
             digit = code - (max_val_v + 1)
@@ -102,7 +150,21 @@ def map_levels_to_physical_values(
     nx: int | None = None,
     missing_level: int | None = 0,
 ) -> np.ndarray:
-    """展開済みのレベル番号列を代表値テーブルで物理量（float32）に変換する。"""
+    """展開済みのレベル番号列を代表値テーブルで物理量（float32）に変換する。
+
+    Args:
+        levels (np.ndarray): レベル番号配列。
+        level_table (np.ndarray): インデックス＝レベル番号に対応する物理量代表値テーブル。
+        ny (int | None): 2次元化する場合の緯度方向格子数（既定: ``None``）。
+        nx (int | None): 2次元化する場合の経度方向格子数（既定: ``None``）。
+        missing_level (int | None): 欠測 (``NaN``) とみなすレベル番号。``None`` で欠測置換しない（既定: ``0``）。
+
+    Returns:
+        values (np.ndarray): 物理量へ変換された ``float32`` 配列（``ny, nx`` 指定時は 2 次元）。
+
+    Note:
+        - テーブル長を超える異常レベル値は ``np.clip`` で末尾要素に丸めて参照する。
+    """
     arr = levels.reshape(ny, nx) if (ny is not None and nx is not None) else levels
     safe_idx = np.clip(arr, 0, len(level_table) - 1)
     values = level_table[safe_idx].astype(np.float32)
@@ -112,7 +174,19 @@ def map_levels_to_physical_values(
 
 
 def _unpack_nbits(payload: bytes, nbit: int) -> np.ndarray:
-    """バイト列を nbit 幅の符号なし整数配列へ高速展開する。"""
+    """バイト列を ``nbit`` 幅の符号なし整数配列へ高速展開する。
+
+    Args:
+        payload (bytes): 第7節のデータ本体バイト列（先頭 5 バイトの節ヘッダを除いた部分）。
+        nbit (int): 1符号あたりのビット幅（4, 8, 16 や任意ビット幅に対応）。
+
+    Returns:
+        np.ndarray: 展開された符号なし整数配列（8/4bit は ``uint8``、16bit は ``>u2``、その他は ``int32``）。
+
+    Note:
+        - 4 / 8 / 16 bit はビット単位展開を省いた専用高速パスを使用する。
+        - 総ビット数が ``nbit`` で割り切れない末尾のパディングビットは切り捨てられる。
+    """
     if nbit == 8:
         return np.frombuffer(payload, dtype=np.uint8)
     if nbit == 16:
@@ -142,7 +216,28 @@ def _iter_rle_fields(
     bbox: tuple[float, float, float, float] | None = None,
     target_step_index: int | None = None,
 ) -> list[dict[str, Any]]:
-    """GRIB2 ファイル内のテンプレート 5.200 / 7.200 フィールドを走査してデコードする内部ヘルパー。"""
+    """GRIB2 ファイル内のテンプレート 5.200 / 7.200 フィールドを走査してデコードする内部ヘルパー。
+
+    Args:
+        filepath (str | Path): 対象 GRIB2 ファイルパス。
+        param_keys (Collection[tuple[int, int, int]] | None): 抽出対象の ``(discipline, param_cat, param_num)`` 集合（既定: ``None``）。
+        steps (Collection[int] | None): 抽出対象の予報時間値または時間単位ステップ集合（既定: ``None``）。
+        missing_level (int | None): 欠測とみなすレベル番号（既定: ``0``）。
+        return_levels (bool): ``True`` の場合、代表値変換を行わず生レベル番号 (float32) を返す（既定: ``False``）。
+        target_field_index (int | None): 特定の 1 フィールドのみをデコードする場合の 0 始まりインデックス（既定: ``None``）。
+        bbox (tuple[float, float, float, float] | None): 領域分割タイル型ファイルで重なりがないタイルを
+            デコード前に除外するための矩形 ``(lon_min, lon_max, lat_min, lat_max)``（既定: ``None``）。
+        target_step_index (int | None): 要素ごとの出現時刻順インデックスで 1 時刻分のみ抽出する指定（既定: ``None``）。
+
+    Returns:
+        results (list[dict[str, Any]]): デコード済みフィールド辞書のリスト。各要素は
+            ``key``, ``values``, ``lats``, ``lons``, ``dlat``, ``dlon``, ``ref_time``, ``step``,
+            ``valid_time``, ``meta`` を持つ。
+
+    Note:
+        - 緯度・経度座標は昇順（南→北、西→東）へ正規化し、データ配列も連動して反転する。
+        - PDT 8 / 11（統計期間終了時刻を持つテンプレート）では終了時刻を ``valid_time`` として優先採用する。
+    """
     path = Path(filepath)
     raw = path.read_bytes()
     n_bytes = len(raw)
@@ -272,6 +367,7 @@ def _iter_rle_fields(
                             sec_pos += sec_len
                             continue
 
+                    # タイル領域と要求 bbox に重なりがない場合はビット展開をスキップ
                     if bbox is not None:
                         b_lon_min, b_lon_max, b_lat_min, b_lat_max = bbox
                         t_lat_min, t_lat_max = (lat1, lat2) if lat1 <= lat2 else (lat2, lat1)
@@ -299,6 +395,7 @@ def _iter_rle_fields(
                                 levels, level_table, ny=nj, nx=ni, missing_level=missing_level
                             )
 
+                        # 緯度・経度座標を昇順に正規化
                         lats = np.linspace(lat1, lat2, nj)
                         lons = np.linspace(lon1, lon2, ni)
                         if lats[0] > lats[-1]:
@@ -361,7 +458,24 @@ def decode_jma_rle_grib2(
     missing_level: int | None = 0,
     return_levels: bool = False,
 ) -> tuple[xr.DataArray, dict[str, Any]]:
-    """テンプレート 5.200 / 7.200 の指定フィールドをデコードし、2次元 DataArray (lat, lon) とメタデータを返す。"""
+    """テンプレート 5.200 / 7.200 の指定フィールドをデコードし、2次元 DataArray ``(lat, lon)`` とメタデータを返す。
+
+    Args:
+        filepath (str | Path): デコード対象の GRIB2 ファイルパス。
+        field_index (int): 抽出する RLE フィールドの 0 始まりインデックス（既定: ``0``）。
+        param_keys (Collection[tuple[int, int, int]] | None): 対象パラメータキーの絞り込み（既定: ``None``）。
+        missing_level (int | None): 欠測とみなすレベル番号（既定: ``0``）。
+        return_levels (bool): ``True`` の場合、物理量代表値へ変換せず生レベル番号を返す（既定: ``False``）。
+
+    Returns:
+        tuple[xr.DataArray, dict[str, Any]]: 以下の2要素タプル。
+            - da (xr.DataArray): 2 次元 ``(lat, lon)`` のデータ配列（時刻座標があれば付随座標に設定）。
+            - meta (dict[str, Any]): GRIB2 ヘッダ・代表値テーブルサンプル等のメタデータ辞書。
+
+    Note:
+        - 指定 ``field_index`` に該当するテンプレート 5.200/7.200 フィールドが見つからない場合は
+          ``JmaDecodeError`` を送出する。
+    """
     path = Path(filepath)
     decoded = _iter_rle_fields(
         path,
@@ -397,7 +511,20 @@ def _build_mosaic_grid(
     *,
     bbox: tuple[float, float, float, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """複数タイル（250m/1km 混在を含む）から最高解像度に合わせた共通規則格子 (lats, lons) を構築する。"""
+    """複数タイル（250m/1km 混在を含む）から最高解像度に合わせた共通規則格子 ``(lats, lons)`` を構築する。
+
+    Args:
+        tiles (list[dict[str, Any]]): ``_iter_rle_fields()`` が返したタイル辞書のリスト。
+        bbox (tuple[float, float, float, float] | None): 生成格子を制限する矩形
+            ``(lon_min, lon_max, lat_min, lat_max)``（既定: ``None``）。
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: 共通格子の ``(target_lats, target_lons)`` 1 次元配列。
+
+    Note:
+        - 最高解像度タイルの格子原点に位相を合わせることで、細格子タイルのサンプリングずれを防いでいる。
+        - ``bbox`` 未指定で広域 250m タイル群をモザイクすると非常に大きな格子配列が生成される点に注意。
+    """
     pos_dlats = [float(t["dlat"]) for t in tiles if t.get("dlat", 0.0) > 0]
     pos_dlons = [float(t["dlon"]) for t in tiles if t.get("dlon", 0.0) > 0]
     dlat = min(pos_dlats) if pos_dlats else 1e-3
@@ -438,7 +565,20 @@ def _mosaic_rle_tiles(
     target_lats: np.ndarray,
     target_lons: np.ndarray,
 ) -> np.ndarray:
-    """同一時刻の複数領域タイルを粗格子→細格子の順に共通格子へモザイク合成する。"""
+    """同一時刻の複数領域タイルを粗格子→細格子の順に共通格子へモザイク合成する。
+
+    Args:
+        tiles (list[dict[str, Any]]): 同一時刻のタイル辞書リスト。
+        target_lats (np.ndarray): 合成先共通格子の緯度配列。
+        target_lons (np.ndarray): 合成先共通格子の経度配列。
+
+    Returns:
+        canvas (np.ndarray): 合成済みの 2 次元配列 ``(len(target_lats), len(target_lons))`` (float32)。
+
+    Note:
+        - 粗解像度タイル（例: 海上 1km）を先に敷き、高解像度タイル（例: 陸上 250m）の有効値で上書きすることで、
+          高解像度降水ナウキャスト等の混在解像度データをシームレスに統合する。
+    """
     canvas = np.full((len(target_lats), len(target_lons)), np.nan, dtype=np.float32)
     # 粗解像度（例: 1km海上）を先に敷き、高解像度（例: 250m陸上・沿岸）で上書きする
     ordered = sorted(
@@ -463,6 +603,7 @@ def _mosaic_rle_tiles(
         if y_idx.size == 0 or x_idx.size == 0:
             continue
 
+        # 最近傍格子インデックスを求めて有効値のみキャンバスへ転写
         src_y = np.clip(np.rint((target_lats[y_idx] - float(t_lats[0])) / t_dlat).astype(np.intp), 0, len(t_lats) - 1)
         src_x = np.clip(np.rint((target_lons[x_idx] - float(t_lons[0])) / t_dlon).astype(np.intp), 0, len(t_lons) - 1)
         patch = t_vals[np.ix_(src_y, src_x)]
@@ -484,7 +625,27 @@ def decode_jma_rle_grib2_all(
     bbox: tuple[float, float, float, float] | None = None,
     step_index: int | None = None,
 ) -> list[tuple[xr.DataArray, dict[str, Any]]]:
-    """テンプレート 5.200 / 7.200 の一致する全フィールドをデコードし、要素ごとに時系列結合（タイル分割時はモザイク合成）した DataArray 群を返す。"""
+    """テンプレート 5.200 / 7.200 の一致する全フィールドをデコードし、要素ごとに時系列結合（タイル分割時はモザイク合成）した DataArray 群を返す。
+
+    Args:
+        filepath (str | Path): デコード対象の GRIB2 ファイルパス。
+        param_keys (Collection[tuple[int, int, int]] | None): 抽出対象のパラメータキー集合（既定: ``None``）。
+        steps (Collection[int] | None): 抽出対象の予報ステップ集合（既定: ``None``）。
+        missing_level (int | None): 欠測とみなすレベル番号（既定: ``0``）。
+        return_levels (bool): ``True`` の場合、生レベル番号を返す（既定: ``False``）。
+        bbox (tuple[float, float, float, float] | None): タイル絞り込み・モザイク範囲制限用の矩形
+            ``(lon_min, lon_max, lat_min, lat_max)``（既定: ``None``）。
+        step_index (int | None): 要素ごとの出現時刻順インデックスで 1 時刻分のみ抽出する指定（既定: ``None``）。
+
+    Returns:
+        out (list[tuple[xr.DataArray, dict[str, Any]]]): 要素ごとの ``(DataArray, meta)`` のリスト。
+            複数時刻がある場合は ``(step, lat, lon)`` または ``(valid_time, lat, lon)`` の 3 次元となる。
+
+    Note:
+        - 一致フィールドが存在しない場合、``bbox`` 指定時は ``JmaSpatialError``、未指定時は ``JmaDecodeError`` を送出する。
+        - 同一時刻に複数領域タイルが存在する場合は自動でモザイク合成を行う。
+        - 同一要素内で異なる格子サイズが混在する場合は最頻出サイズに一致するフィールドのみを結合する。
+    """
     path = Path(filepath)
     decoded = _iter_rle_fields(
         path,
@@ -574,6 +735,7 @@ def decode_jma_rle_grib2_all(
         vtimes_list = [it["valid_time"] for it in same_shape]
         rtimes_set = {it["ref_time"] for it in same_shape if it["ref_time"] is not None}
 
+        # 時刻座標の重複有無に応じて step 軸 / valid_time 軸 / 連番 step 軸を選択
         if all(s is not None for s in steps_list) and len(set(steps_list)) == len(same_shape) and len(rtimes_set) <= 1:
             coords = {
                 "step": np.array(steps_list, dtype="timedelta64[ns]"),

@@ -18,7 +18,19 @@ T = TypeVar("T", xr.Dataset, xr.DataArray, pd.DataFrame)
 
 
 def resolve_bbox(bbox: BBox | str) -> BBox:
-    """プリセット名または 4 要素タプルを (lon_min, lon_max, lat_min, lat_max) へ解決する。"""
+    """領域プリセット名または 4 要素タプルを ``(lon_min, lon_max, lat_min, lat_max)`` へ解決する。
+
+    Args:
+        bbox (BBox | str): プリセット名（例: ``"JAPAN"``, ``"KANTO"``、大文字小文字不問）
+            または ``(lon_min, lon_max, lat_min, lat_max)`` の 4 要素タプル。
+
+    Returns:
+        BBox: ``(lon_min, lon_max, lat_min, lat_max)`` の float 4 要素タプル。
+
+    Note:
+        - 未定義のプリセット名または要素数が 4 でないタプルが渡された場合は ``JmaSpatialError`` を送出する。
+        - 利用可能なプリセット一覧は ``jma_gpv.types.BBOX_PRESETS`` で定義されている。
+    """
     if isinstance(bbox, str):
         key = bbox.upper()
         if key not in BBOX_PRESETS:
@@ -30,7 +42,20 @@ def resolve_bbox(bbox: BBox | str) -> BBox:
 
 
 def _normalize_lon_bounds(lon_min: float, lon_max: float, data_lons: np.ndarray) -> tuple[float, float]:
-    """データの経度系（0..360 vs -180..180）に合わせて矩形の経度範囲を調整する。"""
+    """データの経度表記系（0..360 vs -180..180）に合わせて矩形の経度範囲を正規化する。
+
+    Args:
+        lon_min (float): 矩形の西端経度（度）。
+        lon_max (float): 矩形の東端経度（度）。
+        data_lons (np.ndarray): 対象データに含まれる経度座標配列。
+
+    Returns:
+        tuple[float, float]: 調整後の ``(lon_min, lon_max)``。
+
+    Note:
+        - ``data_lons`` の最大値が 180.0 を超える場合（0..360 系）にのみ、負の経度を ``% 360.0`` で正値へ変換する。
+        - 日付変更線（180°）をまたぐ矩形の分割切り出しには対応していない。
+    """
     if data_lons.size == 0:
         return lon_min, lon_max
     if float(np.nanmax(data_lons)) > 180.0:
@@ -42,7 +67,21 @@ def _normalize_lon_bounds(lon_min: float, lon_max: float, data_lons: np.ndarray)
 
 
 def subset_bbox(obj: T, bbox: BBox | str) -> T:
-    """Dataset / DataArray / DataFrame から指定矩形エリア（またはプリセット名）を切り出す。"""
+    """Dataset / DataArray / DataFrame から指定矩形エリア（またはプリセット名）を切り出す。
+
+    Args:
+        obj (xr.Dataset | xr.DataArray | pd.DataFrame): 空間座標 ``lat``, ``lon`` を持つ対象オブジェクト。
+        bbox (BBox | str): プリセット名または ``(lon_min, lon_max, lat_min, lat_max)``。
+
+    Returns:
+        T: 入力 ``obj`` と同じ型で、指定矩形内に絞り込まれたサブセット。
+
+    Note:
+        - ``lat`` / ``lon`` 座標（DataFrame の場合は列）が存在しない場合、または抽出結果が空の場合は
+          ``JmaSpatialError`` を送出する。
+        - xarray オブジェクトでは ``lat`` / ``lon`` 座標が昇順・降順のどちらであっても自動的にスライス向きを合わせる。
+        - DataFrame の場合は抽出後に ``reset_index(drop=True)`` して返す。
+    """
     lon_min, lon_max, lat_min, lat_max = resolve_bbox(bbox)
 
     if isinstance(obj, pd.DataFrame):
@@ -64,6 +103,7 @@ def subset_bbox(obj: T, bbox: BBox | str) -> T:
         raise JmaSpatialError("xarray オブジェクトに 'lat' または 'lon' 座標が存在しません。")
 
     lon_min, lon_max = _normalize_lon_bounds(lon_min, lon_max, obj["lon"].values)
+    # 座標が降順（北→南など）でも欠落しないよう始点・終点の大小に応じて slice 向きを決定
     lat_slice = slice(lat_min, lat_max) if float(obj["lat"][0]) <= float(obj["lat"][-1]) else slice(lat_max, lat_min)
     lon_slice = slice(lon_min, lon_max) if float(obj["lon"][0]) <= float(obj["lon"][-1]) else slice(lon_max, lon_min)
     sub = obj.sel(lat=lat_slice, lon=lon_slice)
@@ -72,8 +112,26 @@ def subset_bbox(obj: T, bbox: BBox | str) -> T:
     return sub  # type: ignore[return-value]
 
 
-def _haversine_km(lat1: float | np.ndarray, lon1: float | np.ndarray, lat2: float | np.ndarray, lon2: float | np.ndarray) -> np.ndarray:
-    """2点間の大円距離（km）を算出する。"""
+def _haversine_km(
+    lat1: float | np.ndarray,
+    lon1: float | np.ndarray,
+    lat2: float | np.ndarray,
+    lon2: float | np.ndarray,
+) -> np.ndarray:
+    """2点間（または配列間）の大円距離を Haversine 公式で算出する。
+
+    Args:
+        lat1 (float | np.ndarray): 地点1の緯度（度）。
+        lon1 (float | np.ndarray): 地点1の経度（度）。
+        lat2 (float | np.ndarray): 地点2の緯度（度）。
+        lon2 (float | np.ndarray): 地点2の経度（度）。
+
+    Returns:
+        np.ndarray: 球面近似（地球半径 6371.0 km）による大円距離 (km)。
+
+    Note:
+        - 浮動小数点誤差による ``arcsin`` 定義域外エラーを防ぐため、内部の中間値を ``[0.0, 1.0]`` にクリップしている。
+    """
     r = 6371.0
     p1 = np.radians(lat1)
     p2 = np.radians(lat2)
@@ -94,8 +152,30 @@ def extract_point(
 ) -> xr.Dataset | xr.DataArray:
     """指定した緯度・経度における値（または時系列・鉛直プロファイル）を抽出する。
 
-    skip_nan=True の場合、最寄り格子が全て欠測（沿岸・海洋データ等）なら
-    max_dist_km 以内の最寄り有効格子点を自動探索する。
+    ``skip_nan=True`` の場合、最寄り格子が全て欠測（沿岸・海洋データ等）なら
+    ``max_dist_km`` 以内の最寄り有効格子点を自動探索する。
+
+    Args:
+        obj (xr.Dataset | xr.DataArray): ``lat``, ``lon`` 座標を持つ xarray オブジェクト。
+        lat (float): 抽出対象の緯度（度）。
+        lon (float): 抽出対象の経度（度）。
+        method (Literal["nearest", "linear"]): 抽出手法（既定: ``"nearest"``）。
+            ``"linear"`` 指定時は双線形補間を行い、``skip_nan`` による代替探索は行わない。
+        skip_nan (bool): ``method="nearest"`` かつ最寄り格子が全欠測のとき、
+            近傍の有効格子へフォールバックするか（既定: ``True``）。
+        max_dist_km (float): ``skip_nan=True`` 時の最大探索距離 (km、既定: ``25.0``)。
+
+    Returns:
+        pt (xr.Dataset | xr.DataArray): 抽出された地点データ。
+            ``attrs`` に ``requested_lat``, ``requested_lon``（および ``nearest`` 時は
+            ``extracted_lat``, ``extracted_lon``, ``distance_km``）が付与される。
+
+    Note:
+        - ``lat`` / ``lon`` 座標がない場合、周辺に格子点がない場合、または ``max_dist_km`` 以内に
+          有効格子点が見つからない場合は ``JmaSpatialError`` を送出する。
+        - Dataset に対する ``skip_nan`` 判定では、先頭のデータ変数 (``next(iter(win.data_vars.values()))``) の
+          有効マスクを基準に最寄り有効格子を決定する。
+        - 探索ウィンドウ切り出しでは ``lat`` / ``lon`` が昇順（標準化済み）であることを前提としている。
     """
     if "lat" not in obj.coords or "lon" not in obj.coords:
         raise JmaSpatialError("xarray オブジェクトに 'lat' または 'lon' 座標が存在しません。")
@@ -117,14 +197,21 @@ def extract_point(
     sel_lon = float(pt["lon"].values)
     dist_km = float(_haversine_km(lat, target_lon, sel_lat, sel_lon))
 
-    # 全欠測チェック
     def _is_all_nan(x: xr.Dataset | xr.DataArray) -> bool:
+        """抽出結果に有限値が1つも含まれないかを判定する内部ヘルパー。
+
+        Args:
+            x (xr.Dataset | xr.DataArray): 判定対象の地点データ。
+
+        Returns:
+            bool: 全要素が NaN / 非有限であれば ``True``。
+        """
         if isinstance(x, xr.DataArray):
             return not bool(np.isfinite(x.values).any())
         return not any(bool(np.isfinite(da.values).any()) for da in x.data_vars.values())
 
     if skip_nan and _is_all_nan(pt):
-        # 探索範囲（緯度経度ウィンドウ）を絞ってから有効格子点までの距離を計算
+        # 全格子へ距離計算せず、探索距離に対応する狭い緯度経度ウィンドウへ先に絞る
         deg_pad = max(max_dist_km / 80.0, 0.25)
         win = obj.sel(
             lat=slice(lat - deg_pad, lat + deg_pad),
@@ -142,6 +229,7 @@ def extract_point(
 
         w_lon2d, w_lat2d = np.meshgrid(win["lon"].values, win["lat"].values)
         dists = _haversine_km(lat, target_lon, w_lat2d, w_lon2d)
+        # 欠測格子は距離を無限大として最小距離探索から除外
         dists_valid = np.where(valid_2d, dists, np.inf)
         flat_idx = int(np.argmin(dists_valid))
         min_dist = float(dists_valid.flat[flat_idx])
@@ -171,7 +259,25 @@ def region_stats(
     area_weighted: bool = True,
     percentiles: tuple[float, ...] = (10.0, 50.0, 90.0),
 ) -> pd.DataFrame:
-    """矩形領域内の統計量（平均・標準偏差・最小・最大・分位点・有効格子数）を時刻・ステップごとに算出する。"""
+    """矩形領域内の空間統計量を時刻・ステップ等の非空間次元ごとに算出する。
+
+    Args:
+        da (xr.DataArray): 空間次元 (``lat``, ``lon``) を含むデータ配列。
+        bbox (BBox | str | None): 集計対象領域のプリセット名または矩形タプル。
+            ``None`` の場合は配列全体を対象とする（既定: ``None``）。
+        area_weighted (bool): ``mean`` 算出時に緯度余弦 ``cos(lat)`` による面積重み付けを行うか（既定: ``True``）。
+        percentiles (tuple[float, ...]): 算出するパーセンタイル値（0〜100、既定: ``(10.0, 50.0, 90.0)``）。
+
+    Returns:
+        pd.DataFrame: 非空間次元座標（および存在すれば ``valid_time``）と、
+            ``mean``, ``std``, ``min``, ``max``, ``valid_count``, ``p10`` 等の統計列を持つ表。
+
+    Note:
+        - ``lat`` / ``lon`` のどちらも次元に含まれない場合は ``JmaSpatialError`` を送出する。
+        - 面積重み付けが適用されるのは ``mean`` のみであり、``std`` およびパーセンタイルは無重みで計算される。
+        - 2次元スライスの軸順が ``(lat, lon)`` 以外の場合（例: ``(lon, lat)``）は ``cos_w`` と形状が一致せず、
+          無重み平均へフォールバックする。
+    """
     sub = subset_bbox(da, bbox) if bbox is not None else da
     spatial_dims = [d for d in ("lat", "lon") if d in sub.dims]
     if not spatial_dims:
@@ -182,6 +288,14 @@ def region_stats(
     cos_w = np.cos(np.radians(lats)) if (area_weighted and lats is not None and lats.ndim == 1) else None
 
     def _calc_one(arr_2d: np.ndarray) -> dict[str, float]:
+        """単一の空間スライスから統計量辞書を算出する内部ヘルパー。
+
+        Args:
+            arr_2d (np.ndarray): 空間スライスの数値配列。
+
+        Returns:
+            row (dict[str, float]): ``mean``, ``std``, ``min``, ``max``, ``valid_count`` および各パーセンタイル。
+        """
         mask = np.isfinite(arr_2d)
         valid = arr_2d[mask]
         if valid.size == 0:
@@ -211,7 +325,7 @@ def region_stats(
             rec["valid_time"] = pd.to_datetime(sub.coords["valid_time"].values)
         return pd.DataFrame([rec])
 
-    # 主な反復軸（step / valid_time / time 等）で集計
+    # 非空間次元（step / valid_time / member 等）を1軸にスタックして順次集計
     rows: list[dict[str, object]] = []
     stacked = sub.stack(_idx=iter_dims)
     for i in range(stacked.sizes["_idx"]):
@@ -231,7 +345,22 @@ def mesh_to_latlon(
     *,
     pos: Literal["center", "sw", "ne"] = "center",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """JIS X 0410 地域メッシュコード（4桁:1次 / 6桁:2次 / 8桁:3次）を緯度・経度（度）へ変換する。"""
+    """JIS X 0410 地域メッシュコード（1次/2次/3次）を緯度・経度（度）へ変換する。
+
+    Args:
+        mesh_code (str | int | np.ndarray | pd.Series): 4桁（1次）・6桁（2次）・8桁（3次）の
+            JIS 地域メッシュコード（スカラーまたは配列）。
+        pos (Literal["center", "sw", "ne"]): 返却するメッシュ内の代表点位置
+            （``"center"``: 中心、``"sw"``: 南西端、``"ne"``: 北東端、既定: ``"center"``）。
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: ``(lat, lon)`` の2要素タプル（度）。
+            入力がスカラーの場合は ``(float, float)`` を返し、配列の場合は入力と同じ形状の ``np.ndarray`` を返す。
+
+    Note:
+        - 4/6/8桁の数字以外が含まれる場合は ``JmaSpatialError`` を送出する。
+        - 2分の1地域メッシュ（9桁）や 4分の1地域メッシュ（10桁）には対応していない。
+    """
     codes = np.asarray(mesh_code, dtype=str)
     scalar = codes.ndim == 0
     flat = np.atleast_1d(codes)
@@ -245,6 +374,7 @@ def mesh_to_latlon(
             raise JmaSpatialError(f"JIS メッシュコードは4/6/8桁の数字で指定してください: {c}")
         p = int(s[0:2])
         u = int(s[2:4])
+        # JIS X 0410 の定義に基づき 1次(40分×1度) / 2次(5分×7.5分) / 3次(30秒×45秒) へ展開
         if len(s) == 4:
             lats[i] = (p + offset) / 1.5
             lons[i] = (u + 100) + offset
@@ -268,12 +398,28 @@ def latlon_to_mesh(
     *,
     level: Literal[1, 2, 3] = 3,
 ) -> str | np.ndarray:
-    """緯度・経度（度）から JIS X 0410 地域メッシュコード（1次/2次/3次）を算出する。"""
+    """緯度・経度（度）から JIS X 0410 地域メッシュコード（1次/2次/3次）を算出する。
+
+    Args:
+        lat (float | np.ndarray): 緯度（度、北緯）。
+        lon (float | np.ndarray): 経度（度、東経 100°以上を想定）。
+        level (Literal[1, 2, 3]): 出力するメッシュ次数（1: 4桁, 2: 6桁, 3: 8桁、既定: ``3``）。
+
+    Returns:
+        str | np.ndarray: 算出されたメッシュコード文字列。
+            ``lat`` と ``lon`` がともにスカラーの場合は ``str``、いずれかが配列の場合は
+            ブロードキャスト後形状の ``np.ndarray`` (dtype=object) を返す。
+
+    Note:
+        - 東経 100°未満や負の緯度など JIS X 0410 の対象外領域に対する範囲チェックは行わない。
+        - メッシュ境界上の値では浮動小数点誤差により隣接メッシュへ丸められる場合がある。
+    """
     lat_arr = np.asarray(lat, dtype=np.float64)
     lon_arr = np.asarray(lon, dtype=np.float64)
     scalar = lat_arr.ndim == 0 and lon_arr.ndim == 0
     la, lo = np.broadcast_arrays(np.atleast_1d(lat_arr), np.atleast_1d(lon_arr))
 
+    # 1次(p, u) -> 2次(q, v) -> 3次(r, w) の各桁を余り計算で段階的に算出
     p = np.floor(la * 1.5).astype(np.int64)
     u = np.floor(lo - 100.0).astype(np.int64)
     rem_lat1 = la * 60.0 - p * 40.0

@@ -25,6 +25,7 @@ from .registry import resolve_param_by_short_name
 from .spatial import extract_point, region_stats, resolve_bbox, subset_bbox
 from .types import BBox
 
+# Cartopy が導入されていれば投影図法と高解像度海岸線を使用し、未導入時は内蔵ポリゴンへフォールバック
 try:
     import cartopy.crs as ccrs
     import cartopy.feature as cfeature
@@ -49,7 +50,18 @@ _EMBEDDED_EAST_ASIA_LAND: list[list[list[float]]] = [
 
 
 def setup_japanese_font() -> None:
-    """OS 環境に応じた日本語フォントとマイナス記号設定を適用する。"""
+    """OS 環境に応じた日本語フォントとマイナス記号設定を Matplotlib の rcParams に適用する。
+
+    Args:
+        なし。
+
+    Returns:
+        None: 戻り値なし。
+
+    Note:
+        - モジュールインポート時および各描画関数の先頭で自動的に呼び出される。
+        - 候補フォントがシステムに存在しない場合は Matplotlib のフォールバック動作となる。
+    """
     system = platform.system()
     if system == "Windows":
         plt.rcParams["font.sans-serif"] = ["Meiryo", "MS Gothic", "Yu Gothic", "Hiragino Sans"]
@@ -64,7 +76,20 @@ setup_japanese_font()
 
 
 def get_jma_precipitation_cmap(min_threshold: float = 0.5):
-    """気象庁配色指針（令和2年7月改訂）に基づく8段階降水強度カラーマップを返す。"""
+    """気象庁配色指針（令和2年7月改訂）に基づく 8 段階降水強度カラーマップを返す。
+
+    Args:
+        min_threshold (float): 最小描画閾値（mm/h 等）。この値未満は透明として描画される。
+            デフォルトは 0.5。
+
+    Returns:
+        cmap (ListedColormap): 気象庁準拠の離散カラーマップ（下限透明・80 以上は濃紫）。
+        norm (BoundaryNorm): 各階級境界に対応する正規化オブジェクト。
+        bounds (list[float]): 階級境界値リスト `[min_threshold, 1, 5, 10, 20, 30, 50, 80]`。
+
+    Note:
+        - カラーバーの `extend="max"` と併用することで 80 mm/h 以上の超過階級（`#b40068`）を表示する。
+    """
     bounds = [min_threshold, 1.0, 5.0, 10.0, 20.0, 30.0, 50.0, 80.0]
     colors_7 = ["#f2f2ff", "#a0d2ff", "#218cff", "#0041ff", "#faf500", "#ff9900", "#ff2800"]
     cmap = ListedColormap(colors_7).with_extremes(under=(0.0, 0.0, 0.0, 0.0), over="#b40068")
@@ -73,7 +98,19 @@ def get_jma_precipitation_cmap(min_threshold: float = 0.5):
 
 
 def get_jma_kikikuru_cmap():
-    """気象庁キキクル（危険度分布）の5段階カラーマップを返す。"""
+    """気象庁キキクル（危険度分布）の 5 段階カラーマップを返す。
+
+    Args:
+        なし。
+
+    Returns:
+        cmap (ListedColormap): 5 段階（灰・黄・赤・紫・黒）の離散カラーマップ（1 未満は透明）。
+        norm (BoundaryNorm): 整数コード 1〜5 に対応する正規化オブジェクト。
+        ticks (list[int]): カラーバー目盛り位置 `[1, 2, 3, 4, 5]`。
+
+    Note:
+        - コード 1=留意、2=注意、3=警戒、4=危険、5=切迫（災害切迫）に対応する。
+    """
     bounds = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
     colors = ["#e0e0e0", "#f2e700", "#ff2800", "#aa00aa", "#0c000c"]
     cmap = ListedColormap(colors).with_extremes(under=(0.0, 0.0, 0.0, 0.0))
@@ -82,7 +119,20 @@ def get_jma_kikikuru_cmap():
 
 
 def get_jma_weather_category_cmap():
-    """気象庁ガイダンス天気カテゴリ（JMA4.9: 1=晴, 2=曇, 3=雨, 4=雨/雪, 5=雪）カラーマップを返す。"""
+    """気象庁ガイダンス天気カテゴリ（JMA4.9: 1=晴, 2=曇, 3=雨, 4=雨/雪, 5=雪）カラーマップを返す。
+
+    Args:
+        なし。
+
+    Returns:
+        cmap (ListedColormap): 5 分類の離散カラーマップ（範囲外は透明）。
+        norm (BoundaryNorm): 整数コード 1〜5 に対応する正規化オブジェクト。
+        ticks (list[int]): カラーバー目盛り位置 `[1, 2, 3, 4, 5]`。
+        labels (list[str]): 各コードに対応する日本語ラベル `["晴れ", "曇り", "雨", "雨/雪", "雪"]`。
+
+    Note:
+        - 1 未満および 5 超（欠測コード 255 等）は透明として描画される。
+    """
     bounds = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
     colors = ["#ff9f1c", "#adb5bd", "#218cff", "#7b2cbf", "#caf0f8"]
     cmap = ListedColormap(colors).with_extremes(under=(0.0, 0.0, 0.0, 0.0), over=(0.0, 0.0, 0.0, 0.0))
@@ -104,7 +154,22 @@ _JMA_CLOUD_TYPE_ORDER: list[tuple[int, str, Any]] = [
 
 
 def get_jma_cloud_type_cmap():
-    """高分解能雲情報（HCAI）雲型（GRIB2 Code Table 4.203）の8分類離散カラーマップを返す。"""
+    """高分解能雲情報（HCAI）雲型（GRIB2 Code Table 4.203）の 8 分類離散カラーマップを返す。
+
+    Args:
+        なし。
+
+    Returns:
+        cmap (ListedColormap): 8 分類の離散カラーマップ（NaN 等の欠測値は透明）。
+        norm (BoundaryNorm): 再マップ後の連続インデックス `0..7` に対応する正規化オブジェクト。
+        ticks (list[int]): カラーバー目盛り位置 `[0, 1, ..., 7]`。
+        labels (list[str]): 各インデックスの日本語雲型ラベル。
+        codes (list[int]): 元の GRIB2 雲型コード列（`_remap_discrete_codes()` の入力に使用）。
+
+    Note:
+        - HCAI の雲型コードは `0, 1, 3, 4, 200, 201, 202, 204` のように不連続なため、
+          描画前に `_remap_discrete_codes(arr, codes)` で連続インデックスへ変換する必要がある。
+    """
     codes = [c for c, _, _ in _JMA_CLOUD_TYPE_ORDER]
     labels = [lbl for _, lbl, _ in _JMA_CLOUD_TYPE_ORDER]
     colors = [col for _, _, col in _JMA_CLOUD_TYPE_ORDER]
@@ -116,7 +181,18 @@ def get_jma_cloud_type_cmap():
 
 
 def _remap_discrete_codes(arr: np.ndarray, codes: list[int]) -> np.ndarray:
-    """不連続なカテゴリコード配列を 0..N-1 の連続インデックスへ変換する（未知値は NaN）。"""
+    """不連続なカテゴリコード配列を 0..N-1 の連続インデックスへ変換する（未知値は NaN）。
+
+    Args:
+        arr (np.ndarray): 元のカテゴリコードを含む数値配列（任意形状）。
+        codes (list[int]): インデックス `0..len(codes)-1` へ対応付ける整数コード列。
+
+    Returns:
+        out (np.ndarray): `float32` 型の変換済み配列。`codes` に含まれない値および元の NaN は NaN となる。
+
+    Note:
+        - 浮動小数点誤差を吸収するため、有限値は `np.rint()` で最近傍整数へ丸めてから照合する。
+    """
     out = np.full(arr.shape, np.nan, dtype=np.float32)
     finite = np.isfinite(arr)
     if not np.any(finite):
@@ -129,6 +205,7 @@ def _remap_discrete_codes(arr: np.ndarray, codes: list[int]) -> np.ndarray:
     return out
 
 
+# 暗色系カラーマップ一覧（海岸線が背景色に埋もれやすいため白縁取りを自動有効化する対象）
 _DARK_CMAPS = frozenset({
     "plasma",
     "inferno",
@@ -149,7 +226,25 @@ def setup_map_axis(
     ocean_color: str = "#eef6ff",
     coastline_halo: bool = False,
 ) -> dict[str, Any]:
-    """地図座標軸と海岸線を設定する（Cartopy 優先、未導入時は内蔵ポリゴンへフォールバック）。"""
+    """地図座標軸と海岸線を設定する（Cartopy 優先、未導入時は内蔵ポリゴンへフォールバック）。
+
+    Args:
+        ax (Axes): 地図を描画する Matplotlib の Axes（Cartopy 利用時は GeoAxes）。
+        extent (BBox): 表示範囲 `(lon_min, lon_max, lat_min, lat_max)`。
+        global_view (bool): True のとき `extent` を無視して全球表示にする（Cartopy 利用時のみ）。
+            デフォルトは False。
+        ocean_color (str): 海域（背景）の塗りつぶし色。デフォルトは `"#eef6ff"`。
+        coastline_halo (bool): True のとき海岸線の背面に薄い白縁取りを敷いて視認性を高める。
+            デフォルトは False。
+
+    Returns:
+        transform_kwargs (dict[str, Any]): 後続の描画関数へ渡す座標変換キーワード引数辞書
+            （Cartopy 利用時は `{"transform": ccrs.PlateCarree()}`、未導入時は空辞書 `{}`）。
+
+    Note:
+        - Cartopy 未導入時は `_EMBEDDED_EAST_ASIA_LAND` の簡易海岸線ポリゴンを描画するため、
+          日本周辺以外の領域では陸地ポリゴンが表示されない。
+    """
     if HAS_CARTOPY:
         ax.set_facecolor(ocean_color)
         if global_view:
@@ -178,7 +273,19 @@ def setup_map_axis(
 
 
 def _select_2d_slice(da: xr.DataArray) -> tuple[xr.DataArray, str]:
-    """多次元 DataArray から代表の 2D (lat, lon) スライスを切り出し、ラベル文字列を返す。"""
+    """多次元 DataArray から代表の 2D (lat, lon) スライスを切り出し、タイトル用ラベル文字列を返す。
+
+    Args:
+        da (xr.DataArray): 2 次元以上の DataArray（`lat`, `lon` 以外に `step`, `level`, `number` 等を含み得る）。
+
+    Returns:
+        arr (xr.DataArray): `lat`, `lon` 以外の次元を先頭要素（インデックス 0）で固定した 2D DataArray。
+        slice_tag (str): 固定した次元の値をカンマ区切りで表すラベル（例: `"FH+3h, 850hPa"`）。
+
+    Note:
+        - 特定の時刻・気圧面・メンバーを描画したい場合は、呼び出し前に `.isel()` / `.sel()` で
+          2 次元に絞り込んでおくことを推奨する。
+    """
     arr = da
     tags: list[str] = []
     for dim in list(arr.dims):
@@ -208,7 +315,28 @@ def _resolve_style(
     vmin: float | None,
     vmax: float | None,
 ) -> tuple[Any, Any, list[float] | None, list[str] | None, str, list[int] | None]:
-    """style 指定と属性から (cmap, norm, ticks, tick_labels, extend, discrete_codes) を決定する。"""
+    """style 指定と DataArray 属性から描画用カラーマップ設定一式を決定する。
+
+    Args:
+        style (str): スタイル名（`"auto"`, `"jma_rain"`, `"kikikuru"`, `"weather_cat"`,
+            `"cloud_type"`, `"diverging"`, または任意の Matplotlib カラーマップ名）。
+        da_attrs (dict[str, Any]): 変数の属性辞書（`recommended_cmap` 参照用）。
+        vals (np.ndarray): 描画対象データの数値配列（`"diverging"` の対称レンジ算出用）。
+        vmin (float | None): カラースケール下限値（未指定時は自動）。
+        vmax (float | None): カラースケール上限値（未指定時は自動）。
+
+    Returns:
+        cmap (Any): Matplotlib カラーマップオブジェクトまたはカラーマップ名。
+        norm (Any): `BoundaryNorm` / `Normalize` オブジェクト、または自動正規化時の None。
+        ticks (list[float] | None): カラーバー目盛り位置リスト（自動時は None）。
+        tick_labels (list[str] | None): カテゴリ用カラーバー目盛りラベル（連続値時は None）。
+        extend (str): カラーバー端部の矢印指定（`"max"` または `"neither"`）。
+        discrete_codes (list[int] | None): 不連続コード再マップ用の元コード列（不要時は None）。
+
+    Note:
+        - `style="auto"` の場合は `da_attrs.get("recommended_cmap", "viridis")` を採用する。
+        - `"diverging"` は全有限値の最大絶対値で 0 中心の対称レンジ（`RdBu_r`）を構成する。
+    """
     effective = da_attrs.get("recommended_cmap", "viridis") if style == "auto" else style
     if effective == "jma_rain":
         cmap, norm, bounds = get_jma_precipitation_cmap()
@@ -254,8 +382,40 @@ def plot_map(
 ) -> tuple[Figure, Axes]:
     """指定エリアの地図上に気象データを重ね合わせて描画する。
 
-    疎格子・沿岸データ（高潮ガイダンスや BUFR4 点群等）は自動的に海岸線手前 (zorder=4) の
-    scatter モードへ切り替わり、視認性の低下を防止する。
+    疎格子・沿岸データ（高潮ガイダンスや BUFR4 点群等）は自動的に海岸線手前 (`zorder=4`) の
+    `scatter` モードへ切り替わり、視認性の低下を防止する。
+
+    Args:
+        data (xr.Dataset | xr.DataArray | pd.DataFrame): 描画対象データ。
+            DataFrame の場合は `lat`, `lon` 列と値列を含む点群テーブルとして扱う。
+        var (str | None): `Dataset` または `DataFrame` で描画する変数名・列名。
+            None の場合は先頭のデータ変数／値列を自動選択する。
+        bbox (BBox | str | None): 描画範囲 `(lon_min, lon_max, lat_min, lat_max)` またはプリセット名。
+        mode (Literal["auto", "pcolormesh", "contourf", "scatter"]): 描画モード。デフォルトは `"auto"`。
+        style (str): カラーマップスタイル（`"auto"`, `"jma_rain"`, `"kikikuru"`, `"weather_cat"`,
+            `"cloud_type"`, `"diverging"`, または任意の Matplotlib カラーマップ名）。
+        title (str | None): 図タイトル（None の場合は変数日本語名とスライス情報から自動生成）。
+        cbar_label (str | None): カラーバーラベル（None の場合は変数名と単位から自動生成）。
+        vmin (float | None): カラースケール下限値。
+        vmax (float | None): カラースケール上限値。
+        contour_da (xr.DataArray | None): 等値線として重畳描画する補助 DataArray（海面更正気圧等）。
+        wind_uv (tuple[xr.DataArray, xr.DataArray] | None): 風矢羽（ノット換算）を重畳する `(u, v)` ペア（m/s）。
+        mark_max (bool): True のとき描画範囲内の最大値地点に星印マーカーと凡例を表示する。
+        zoom_peak_pad (float | None): 指定した場合、最大値地点を中心に `±zoom_peak_pad` 度で
+            拡大図を追加生成する（`save_path` 指定時は `*_zoom.<ext>` として保存）。
+        figsize (tuple[float, float]): 図サイズ（インチ単位）。デフォルトは `(9.5, 6.8)`。
+        dpi (int): 解像度（DPI）。デフォルトは 120。
+        save_path (str | Path | None): 画像保存先パス。None の場合はファイル保存しない。
+        show (bool): True のとき `plt.show()` で表示、False のとき図を閉じる。デフォルトは True。
+
+    Returns:
+        fig (Figure): 生成された Matplotlib Figure。
+        ax (Axes): 生成された Matplotlib Axes（Cartopy 利用時は GeoAxes）。
+
+    Note:
+        - DataFrame で描画対象列を特定できない場合は `JmaSpatialError` を送出する。
+        - `wind_uv` の矢羽は m/s からノット（×1.943844）へ自動換算し、約 18×14 点へ間引いて描画する。
+        - 暗色カラーマップ（`_DARK_CMAPS`）使用時のみ海岸線に白縁取り（`coastline_halo=True`）を適用する。
     """
     setup_japanese_font()
 
@@ -295,6 +455,7 @@ def plot_map(
         lats_1d = da2d["lat"].values
         vals = da2d.values
         finite_ratio = float(np.isfinite(vals).mean()) if vals.size else 0.0
+        # 沿岸疎格子または有効格子率 1.5% 未満の疎データは pcolormesh だと見えにくいため scatter に切替
         use_scatter = (mode == "scatter") or (
             mode == "auto" and (bool(attrs.get("is_sparse_coastal", False)) or (0.0 < finite_ratio < 0.015))
         )
@@ -319,6 +480,7 @@ def plot_map(
     auto_title = f"{disp_name} ({slice_tag})" if slice_tag else str(disp_name)
 
     if HAS_CARTOPY:
+        # 0..360 度系の全球・太平洋データでは中央経線を 180 度に設定して日付変更線の分断を防ぐ
         central_lon = 180.0 if (lons_1d.size > 0 and float(np.nanmax(lons_1d)) > 180.0) else 0.0
         subplot_kw: dict[str, Any] = {"projection": ccrs.PlateCarree(central_longitude=central_lon)}
     else:
@@ -332,6 +494,7 @@ def plot_map(
 
     if use_scatter:
         plot_pts = _remap_discrete_codes(val_pts, discrete_codes) if discrete_codes is not None else val_pts
+        # 絶対値が大きい点を後に描画し、極値が周囲の点に隠れないようにする
         order = np.argsort(np.abs(np.nan_to_num(plot_pts))) if plot_pts.size else np.array([], dtype=int)
         n_pts = int(plot_pts.size)
         if n_pts > 20000:
@@ -450,7 +613,20 @@ def plot_map(
 
 
 def _extract_time_axis(da: xr.DataArray, tz: str | None) -> tuple[Any, str]:
-    """時系列描画用の横軸配列とラベルを抽出する。"""
+    """時系列描画用の横軸配列と軸ラベルを抽出する。
+
+    Args:
+        da (xr.DataArray): 時間次元または座標を含む 1D DataArray。
+        tz (str | None): タイムスタンプを変換するタイムゾーン名（例: `"Asia/Tokyo"`）。
+            None の場合は UTC のまま返す。
+
+    Returns:
+        x_vals (Any): `pd.DatetimeIndex`、`np.ndarray`（予報時間または連番インデックス）。
+        xlabel (str): 横軸ラベル文字列。
+
+    Note:
+        - 優先順位は `valid_time`（1 次元以上） > `step`（時間単位へ換算） > `time` > 連番インデックス。
+    """
     if "valid_time" in da.coords and da.coords["valid_time"].ndim >= 1:
         ts = pd.to_datetime(da.coords["valid_time"].values, utc=True)
         if tz:
@@ -468,7 +644,20 @@ def _extract_time_axis(da: xr.DataArray, tz: str | None) -> tuple[Any, str]:
 
 
 def _resolve_categorical_labels(var_name: str | None, attrs: dict[str, Any] | None = None) -> dict[int, str] | None:
-    """変数名や属性からカテゴリ変数（天気カテゴリ等）の {コード: ラベル} 辞書を取得する。"""
+    """変数名や属性から離散カテゴリ変数（天気カテゴリ等）の `{コード: ラベル}` 辞書を取得する。
+
+    Args:
+        var_name (str | None): 変数の短縮名（例: `"weather_cat"`）。
+        attrs (dict[str, Any] | None): DataArray の属性辞書（`jma_categories` 参照用）。
+
+    Returns:
+        categories (dict[int, str] | None): 整数コードから日本語ラベルへの対応辞書。
+            カテゴリ変数でない場合は None。
+
+    Note:
+        - `attrs["jma_categories"]` が設定されている場合はそれを優先し、
+          未設定時のみ `resolve_param_by_short_name()` でレジストリを参照する。
+    """
     if attrs and isinstance(attrs.get("jma_categories"), dict) and attrs["jma_categories"]:
         return {int(k): str(v) for k, v in attrs["jma_categories"].items()}
     if var_name:
@@ -479,7 +668,20 @@ def _resolve_categorical_labels(var_name: str | None, attrs: dict[str, Any] | No
 
 
 def _apply_categorical_yaxis(ax: Axes, categories: dict[int, str], plotted_values: list[np.ndarray]) -> None:
-    """離散カテゴリ変数の縦軸を整数目盛り・日本語ラベルに設定する。"""
+    """離散カテゴリ変数の縦軸を整数目盛り・日本語ラベルに設定する。
+
+    Args:
+        ax (Axes): 縦軸を設定する Matplotlib Axes。
+        categories (dict[int, str]): `{整数コード: 日本語ラベル}` の辞書。
+        plotted_values (list[np.ndarray]): 描画された各系列の数値配列リスト。
+
+    Returns:
+        None: 戻り値なし。
+
+    Note:
+        - 255 等の欠測センチネルコード（`k >= 250` かつ `"欠測"` を含む）は、
+          実データ内に存在しない限り縦軸目盛りから除外してレンジの引き伸ばしを防ぐ。
+    """
     finite_vals: set[int] = set()
     for arr in plotted_values:
         valid = arr[np.isfinite(arr)]
@@ -517,7 +719,34 @@ def plot_timeseries(
     save_path: str | Path | None = None,
     show: bool = True,
 ) -> tuple[Figure, Axes]:
-    """指定地点（単一／複数）または矩形領域集計の時系列グラフを描画する。"""
+    """指定地点（単一／複数）または矩形領域集計の時系列グラフを描画する。
+
+    Args:
+        data (xr.Dataset | xr.DataArray | pd.DataFrame): 描画対象データ。
+        var (str | None): `Dataset` または `DataFrame` から抽出する変数名・列名。
+        points (dict[str, tuple[float, float]] | None): 地点別の時系列を比較描画する辞書
+            `{"東京": (35.68, 139.77), ...}`。指定時は `bbox` / `agg` より優先される。
+        bbox (BBox | str | None): 領域集計する矩形範囲またはプリセット名。
+        agg (Literal["mean", "max", "min", "p90"]): 領域集計時の統計量。デフォルトは `"mean"`。
+        kind (Literal["auto", "line", "bar", "step"]): グラフ種別。`"auto"` ではカテゴリ変数を
+            階段グラフ（`step`）、降水系変数の単一系列を棒グラフ（`bar`）、それ以外を折れ線（`line`）にする。
+        tz (str | None): 横軸時刻のタイムゾーン名。デフォルトは `"Asia/Tokyo"`。
+        thresholds (list[tuple[float, str, str]] | None): 水平基準線 `(値, ラベル, 色)` のリスト。
+        title (str | None): 図タイトル（None で自動生成）。
+        ylabel (str | None): 縦軸ラベル（None で変数名・単位から自動生成）。
+        figsize (tuple[float, float]): 図サイズ（インチ単位）。デフォルトは `(9.0, 4.2)`。
+        dpi (int): 解像度（DPI）。デフォルトは 110。
+        save_path (str | Path | None): 画像保存先パス。
+        show (bool): True のとき `plt.show()` で表示、False のとき図を閉じる。デフォルトは True。
+
+    Returns:
+        fig (Figure): 生成された Matplotlib Figure。
+        ax (Axes): 生成された Matplotlib Axes。
+
+    Note:
+        - `level` や `number` 等の非時間・非空間次元が残っている場合は先頭要素（インデックス 0）を選択する。
+        - 複数地点を棒グラフ指定（`kind="bar"`）した場合、重なりを避けるため折れ線描画にフォールバックする。
+    """
     setup_japanese_font()
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi, facecolor="white")
     cat_labels: dict[int, str] | None = None
@@ -635,7 +864,33 @@ def plot_ensemble_plume(
     save_path: str | Path | None = None,
     show: bool = True,
 ) -> tuple[Figure, Any]:
-    """アンサンブル時系列のプルーム図（全メンバー＋平均＋10–90%帯、任意で超過確率下段）を描画する。"""
+    """アンサンブル時系列のプルーム図（全メンバー＋平均＋10–90% 帯、任意で超過確率下段）を描画する。
+
+    Args:
+        da (xr.DataArray): アンサンブル次元と時間次元を持つ DataArray。
+        point (tuple[float, float] | None): 抽出対象地点 `(lat, lon)`。指定時は `bbox` より優先。
+        bbox (BBox | str | None): 空間平均をとる領域またはプリセット名。`point`・`bbox` とも未指定かつ
+            `(lat, lon)` 次元がある場合は全域平均をとる。
+        member_dim (str): アンサンブルメンバー次元名。デフォルトは `"number"`。
+        threshold (float | None): 超過確率（`>= threshold`）を下段パネルに描画するための閾値。
+            None の場合は上段プルーム図のみ描画する。
+        tz (str | None): 横軸時刻のタイムゾーン名。デフォルトは `"Asia/Tokyo"`。
+        title (str | None): 図タイトル（None で自動生成）。
+        ylabel (str | None): 上段縦軸ラベル（None で変数名・単位から自動生成）。
+        figsize (tuple[float, float]): 図サイズ（インチ単位）。デフォルトは `(9.5, 5.4)`。
+        dpi (int): 解像度（DPI）。デフォルトは 110。
+        save_path (str | Path | None): 画像保存先パス。
+        show (bool): True のとき `plt.show()` で表示、False のとき図を閉じる。デフォルトは True。
+
+    Returns:
+        fig (Figure): 生成された Matplotlib Figure。
+        axes (Axes | tuple[Axes, Axes]): `threshold` 指定時は `(ax1, ax2)`、未指定時は `ax1`。
+
+    Note:
+        - `member_dim` または時間次元（`step`, `time`, `valid_time`）が見つからない場合は
+          `JmaSpatialError` を送出する。
+        - 下段の超過確率には Wilson スコア区間による 95% 信頼区間エラーバーを付与する。
+    """
     setup_japanese_font()
     sub = da
     if point is not None:
@@ -645,6 +900,7 @@ def plot_ensemble_plume(
     elif "lat" in sub.dims and "lon" in sub.dims:
         sub = sub.mean(dim=["lat", "lon"])
 
+    # アンサンブル次元・時間次元以外（気圧面等）が残っていれば先頭要素を固定
     for d in list(sub.dims):
         if d not in (member_dim, "step", "time", "valid_time"):
             sub = sub.isel({d: 0})
@@ -659,6 +915,7 @@ def plot_ensemble_plume(
     sub = sub.transpose(member_dim, time_dim)
     x_vals, xlabel = _extract_time_axis(sub.isel({member_dim: 0}), tz)
     mat = sub.values.astype(float)  # (n_members, n_times)
+    # 全メンバー欠測時刻における NumPy の RuntimeWarning を局所的に抑止して統計量を算出
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="All-NaN slice encountered", category=RuntimeWarning)
         warnings.filterwarnings("ignore", message="Mean of empty slice", category=RuntimeWarning)

@@ -316,7 +316,7 @@ jg.load_dataset(
   | `members` | 任意（キーワード専用） | `Sequence[int] \| None` | `None` | アンサンブル摂動番号フィルタ（例: `[1, 2, 3]`） |
   | `bbox` | 任意（キーワード専用） | `BBox \| str \| None` | `None` | 読込後に切り出す矩形領域またはプリセット名 |
   | `wrap_lon_180` | 任意（キーワード専用） | `bool` | `False` | `0..360°` 経度を `[-180, 180)` に変換するか |
-  | `memory_guard_mb` | 任意（キーワード専用） | `float` | `80.0` | この容量（MB）を超える GRIB2 は純 Python で軽量事前抽出を実施 |
+  | `memory_guard_mb` | 任意（キーワード専用） | `float` | `80.0` | この容量（MB）を超える GRIB2 はバイナリ直接走査で軽量事前抽出を実施 |
   | `field_index` | 任意（キーワード専用） | `int` | `0` | RLE（テンプレート 5.200/7.200）データで取り出すフィールド番号 |
   | `file_index` | 任意（キーワード専用） | `int` | `0` | アーカイブ内に複数 GRIB がある場合に開くファイル番号 |
   | `missing_level` | 任意（キーワード専用） | `int \| None` | `0` | RLE デコード時に `NaN` 扱いとするレベル番号（`None` で無効） |
@@ -902,7 +902,7 @@ da, meta = decode_jma_rle_grib2(
     return_levels: bool = False,
 ) -> tuple[xr.DataArray, dict[str, Any]]
 ```
-- **機能解説**: 気象庁独自 GRIB2 テンプレート 5.200 / 7.200（解析雨量・ナウキャスト・キキクル等）を純 Python でデコードします。`return_levels=True` で代表値換算前の整数レベル番号を取得できます。
+- **機能解説**: 気象庁独自 GRIB2 テンプレート 5.200 / 7.200（解析雨量・ナウキャスト・キキクル等）を外部ライブラリ不要の独自実装でデコードします。`return_levels=True` で代表値換算前の整数レベル番号を取得できます。
 - **注意事項**: 指定 `field_index` が存在しない場合は `JmaDecodeError` を送出します。
 
 ### 9.4 `inspect_bufr4_file` / `decode_jma_ryuiki_bufr4`

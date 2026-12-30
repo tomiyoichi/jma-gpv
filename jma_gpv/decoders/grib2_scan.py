@@ -1,7 +1,7 @@
 # Copyright (c) 2026 TOMI Yoichi
 # SPDX-License-Identifier: MIT
 
-"""純Python GRIB1/GRIB2 高速バイナリスキャナおよびサブセット抽出器。
+"""外部ライブラリ不要の GRIB1/GRIB2 高速バイナリスキャナおよびサブセット抽出器。
 
 memoryview を用いて第7節（データ本体）のコピーを避け、200MB超の大容量GRIB2でも
 ecCodes/cfgrib をフリーズさせずに高速スキャン・軽量サブセット切り出しを行う。
@@ -18,21 +18,58 @@ import pandas as pd
 
 
 def decode_grib2_signed_int32(raw: int) -> int:
-    """GRIB2 符号・絶対値表現の 32bit 整数を Python 整数へ変換する。"""
+    """GRIB2 符号・絶対値表現の 32bit 整数を Python 整数へ変換する。
+
+    Args:
+        raw (int): 符号・絶対値形式（最上位ビットが符号、下位 31bit が絶対値）の 32bit 符号なし整数。
+
+    Returns:
+        int: 変換後の符号付き Python 整数。
+
+    Note:
+        - GRIB2 仕様は 2 の補数表現ではなく符号・絶対値表現 (sign-magnitude) を採用しているため、
+          ``struct.unpack(">i")`` ではなく本関数でデコードする必要がある。
+    """
     if raw & 0x80000000:
         return -(raw & 0x7FFFFFFF)
     return raw
 
 
 def decode_grib2_signed_int8(raw: int) -> int:
-    """GRIB2 符号・絶対値表現の 8bit 整数（尺度因子等）を変換する。"""
+    """GRIB2 符号・絶対値表現の 8bit 整数（尺度因子など）を Python 整数へ変換する。
+
+    Args:
+        raw (int): 符号・絶対値形式（最上位ビットが符号、下位 7bit が絶対値）の 8bit 符号なし整数。
+
+    Returns:
+        int: 変換後の符号付き Python 整数。
+
+    Note:
+        - 第4節の固定面尺度因子や第5節の10進尺度因子 ``D`` などの復号に使用する。
+    """
     if raw & 0x80:
         return -(raw & 0x7F)
     return raw
 
 
 def scan_grib_file(filepath: str | Path, *, max_messages: int | None = None) -> pd.DataFrame:
-    """ecCodes に依存せず GRIB1/GRIB2 ファイルの全フィールドのヘッダ情報を一覧化する。"""
+    """ecCodes に依存せず GRIB1/GRIB2 ファイルの全フィールドのヘッダ情報を一覧化する。
+
+    Args:
+        filepath (str | Path): 走査対象の GRIB1/GRIB2 ファイルパス。
+        max_messages (int | None): 読み取る最大フィールド数。``None`` の場合は全件走査する（既定: ``None``）。
+
+    Returns:
+        pd.DataFrame: 各フィールドのヘッダ情報テーブル（列: ``msg_idx``, ``edition``, ``discipline``,
+            ``total_length``, ``ref_time_utc``, ``ni``, ``nj``, ``lat_range``, ``lon_range``,
+            ``pdt``, ``param_cat``, ``param_num``, ``surf_type``, ``surf_val``, ``pert_num``,
+            ``forecast_time``, ``drt_num``, ``nbit``, ``maxv``, ``maxm``, ``scale_d``, ``offset``）。
+
+    Note:
+        - 第7節の展開を行わず ``memoryview`` で各節をスキップするため、大容量ファイルでも高速に動作する。
+        - GRIB1 では第0節の総バイト長のみ記録し、GRIB2 固有列は ``-1`` / ``NaN`` / 空文字列となる。
+        - 緯度経度範囲 (``lat_range``, ``lon_range``) は第3節の格子定義テンプレート ``gdt == 0``（等緯度経度格子）のみ対応する。
+    """
     path = Path(filepath)
     raw = path.read_bytes()
     mv = memoryview(raw)
@@ -49,6 +86,7 @@ def scan_grib_file(filepath: str | Path, *, max_messages: int | None = None) -> 
             break
         edition = raw[idx + 7]
         if edition == 1:
+            # GRIB1 は第0節の 3 バイト長のみ記録して次のメッセージへ進む
             total_len = (raw[idx + 4] << 16) | (raw[idx + 5] << 8) | raw[idx + 6]
             records.append(
                 {
@@ -98,6 +136,7 @@ def scan_grib_file(filepath: str | Path, *, max_messages: int | None = None) -> 
         pert_num = -1
         drt = nbit = maxv = maxm = scale_d = -1
 
+        # 1 メッセージ内の複数フィールド連結（第3〜7節の反復）にも対応して順次走査
         while sec_pos + 5 <= msg_end:
             if max_messages is not None and msg_idx >= max_messages:
                 break
@@ -137,6 +176,7 @@ def scan_grib_file(filepath: str | Path, *, max_messages: int | None = None) -> 
                         s_scale = decode_grib2_signed_int8(s_scale_raw)
                         s_val = decode_grib2_signed_int32(s_val_raw)
                         surf_val = float(s_val) * (10.0 ** (-s_scale))
+                # アンサンブル摂動テンプレート (PDT 1 / 11) のメンバー番号を取得
                 if pdt in (1, 11) and sec_len >= 36:
                     pert_num = raw[sec_pos + 35]
             elif sec_num == 5 and sec_len >= 11:
@@ -198,9 +238,36 @@ def extract_grib2_subset(
     pert_num_min: int | None = None,
     max_fields: int | None = None,
 ) -> int:
-    """大容量 GRIB2 から純 Python 走査で条件一致フィールドのみを軽量サブセット GRIB2 に書き出す。
+    """大容量 GRIB2 からバイナリ直接走査で条件一致フィールドのみを軽量サブセット GRIB2 に書き出す。
 
-    単一フィールド・複数フィールド連結メッセージおよび共有ビットマップ (sec6[5]==254) の両方に対応。
+    単一フィールド・複数フィールド連結メッセージおよび共有ビットマップ (``sec6[5] == 254``) の両方に対応する。
+
+    Args:
+        filepath (str | Path): 抽出元の GRIB2 ファイルパス。
+        output_path (str | Path): 抽出結果の書き出し先 GRIB2 パス。
+        param_keys (Collection[tuple[int, int, int]] | None): 抽出対象の ``(discipline, param_cat, param_num)`` 集合。
+            指定時は ``discipline`` / ``param_cat`` / ``param_num`` 個別指定より優先される（既定: ``None``）。
+        discipline (int | None): 抽出対象の discipline（既定: ``None``）。
+        param_cat (int | None): 抽出対象の parameterCategory（既定: ``None``）。
+        param_num (int | None): 抽出対象の parameterNumber（既定: ``None``）。
+        surf_type (int | None): 抽出対象の第1固定面種別コード（既定: ``None``）。
+        surf_val (float | None): 抽出対象の第1固定面値（単一、Pa 等の生値、既定: ``None``）。
+        surf_vals (Collection[float] | None): 抽出対象の第1固定面値コレクション（既定: ``None``）。
+        pdt (int | None): 抽出対象のプロダクト定義テンプレート番号（既定: ``None``）。
+        steps (Collection[int] | None): 抽出対象の予報時間 (``forecast_time``) 集合（既定: ``None``）。
+        members (Collection[int] | None): 抽出対象のアンサンブル摂動番号 (``pert_num``) 集合（既定: ``None``）。
+        pert_num_min (int | None): 抽出対象の最小摂動番号（既定: ``None``）。
+        max_fields (int | None): 書き出す最大フィールド数（既定: ``None``）。
+
+    Returns:
+        written (int): 書き出した独立 GRIB2 メッセージ（フィールド）数。
+
+    Note:
+        - 各一致フィールドは独立した GRIB2 メッセージ（第0〜7節＋終端 ``7777``）として再構築して書き出す。
+          これによりマルチフィールド GRIB2 における ecCodes/cfgrib の ``O(N^2)`` シーク遅延を解消できる。
+        - 共有ビットマップ参照 (``sec6[5] == 254``) を検出した場合は直前の実体ビットマップ (``sec6[5] == 0``) を
+          複製して埋め込むため、切り出し後も欠測マスクが失われない。
+        - ``surf_val`` / ``surf_vals`` の比較は相対許容誤差 ``1e-3 * max(1.0, abs(target))`` で判定する。
     """
     src = Path(filepath)
     dst = Path(output_path)
@@ -228,6 +295,7 @@ def extract_grib2_subset(
             total_len = struct.unpack_from(">Q", mv, idx + 8)[0]
             msg_end = min(idx + total_len, n_bytes)
 
+            # 第0節先頭8バイトと各節の memoryview 参照を保持しながらメッセージ内を走査
             sec0_prefix = mv[idx : idx + 8]
             sec1: memoryview | None = None
             sec2: memoryview | None = None
@@ -264,6 +332,7 @@ def extract_grib2_subset(
                     f_num = raw[sec_pos + 10]
                     f_time = struct.unpack_from(">i", mv, sec_pos + 18)[0]
 
+                    # 指定された全フィルタ条件との一致判定
                     cur_match = True
                     if key_set is not None:
                         cur_match = (f_disc, f_cat, f_num) in key_set
@@ -307,6 +376,7 @@ def extract_grib2_subset(
                     sec5 = sec_view
                 elif sec_num == 6:
                     sec6 = sec_view
+                    # 同一格子内の後続フィールドが bitmap indicator=254 で参照できるよう実体を記憶
                     if sec_len >= 6 and raw[sec_pos + 5] == 0:
                         last_bitmap_sec6 = sec_view
                 elif sec_num == 7:
@@ -318,6 +388,7 @@ def extract_grib2_subset(
                         and sec5 is not None
                         and sec6 is not None
                     ):
+                        # 共有ビットマップ参照 (254) は実体ビットマップへ差し替えて独立メッセージ化
                         use_sec6 = (
                             last_bitmap_sec6
                             if (len(sec6) >= 6 and sec6[5] == 254 and last_bitmap_sec6 is not None)

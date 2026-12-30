@@ -121,7 +121,7 @@ ds = jg.load_dataset(
     bbox="JAPAN",
 )
 ```
-- **大容量ガード**: デフォルトで `80 MB` 超の GRIB2 は、条件指定または代表要素のみを純 Python で軽量切り出ししてから `cfgrib` に渡すため、カーネルクラッシュを防ぎます。
+- **大容量ガード**: デフォルトで `80 MB` 超の GRIB2 は、条件指定または代表要素のみをバイナリ直接走査で軽量切り出ししてから `cfgrib` に渡すため、カーネルクラッシュを防ぎます。
 - **複数ファイル結合**: フォルダやファイルリストから時刻別に結合する場合は `open_mf_dataset(paths, pattern="*.bin", concat_dim="valid_time")` を使用します。
 
 #### pandas.DataFrame として読み込む
