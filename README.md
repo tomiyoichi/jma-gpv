@@ -85,7 +85,7 @@ jg.plot_timeseries(
   @software{tomi_jma_gpv,
     author  = {TOMI, Yoichi},
     title   = {jma-gpv: A Python library for reading, analyzing, and visualizing JMA GPV data},
-    version = {0.1.4},
+    version = {0.1.5},
     year    = {2026},
     url     = {https://github.com/tomiyoichi/jma-gpv}
   }
